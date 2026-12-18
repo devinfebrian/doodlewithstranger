@@ -1,6 +1,20 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
 const MOBILE_VIEWPORT = { width: 390, height: 844 };
+const EVIDENCE_DIR = join('test-artifacts', 'evidence');
+
+const OUTCOME_TEXT = {
+	correct: 'Correct — the guess matched the label.',
+	incorrect: 'Incorrect — the guess did not match the label.',
+	no_label: 'No label submitted in time.',
+	no_bet: 'No bet placed.'
+} as const;
+
+type Role = 'Scribbler' | 'Finisher';
+type Outcome = keyof typeof OUTCOME_TEXT;
 
 async function nonBackgroundPixels(page: Page): Promise<number> {
 	return page.locator('[data-testid="drawing-canvas"]').evaluate((element) => {
@@ -54,9 +68,79 @@ async function drawFinishStroke(page: Page): Promise<void> {
 	]);
 }
 
-test('two isolated browser contexts queue, match, draw live, stay locked, and reconnect', async ({
+function evidencePath(name: string): string {
+	return join(EVIDENCE_DIR, `${name}.png`);
+}
+
+async function screenshot(page: Page, name: string): Promise<void> {
+	await page.screenshot({ path: evidencePath(name), fullPage: true });
+}
+
+async function roleName(page: Page): Promise<Role> {
+	const raw = (await page.getByTestId('role-badge').innerText()).trim().toLowerCase();
+	expect(raw.length).toBeGreaterThan(0);
+	return raw.includes('scribbl') ? 'Scribbler' : 'Finisher';
+}
+
+async function readToken(page: Page): Promise<string> {
+	const token = await page.evaluate(() => window.sessionStorage.getItem('doodle.reconnectToken'));
+	if (!token) throw new Error('Missing reconnect token in sessionStorage');
+	return token;
+}
+
+function sha256Hex(value: string): string {
+	return createHash('sha256').update(value).digest('hex');
+}
+
+async function expectNoTextEntry(page: Page): Promise<void> {
+	expect(await page.locator('input, textarea, [contenteditable="true"]').count()).toBe(0);
+}
+
+async function bodyAndInputText(page: Page): Promise<string> {
+	return page.evaluate(() => {
+		const values = Array.from(document.querySelectorAll('input, textarea')).map((element) => {
+			return (element as HTMLInputElement | HTMLTextAreaElement).value;
+		});
+		return `${document.body.textContent ?? ''}\n${values.join('\n')}`;
+	});
+}
+
+async function expectReveal(
+	page: Page,
+	expected: {
+		outcome: Outcome;
+		label: string;
+		guess: string;
+		category: string;
+		role: Role;
+		blankBaseline?: number;
+	}
+): Promise<void> {
+	const result = page.getByTestId('round-result');
+	await expect(result).toBeVisible();
+	await expect(result).toHaveAttribute('data-outcome', expected.outcome);
+	expect(await page.getByTestId('reveal-label').textContent()).toBe(expected.label);
+	expect(await page.getByTestId('reveal-guess').textContent()).toBe(expected.guess);
+	expect((await page.getByTestId('reveal-category').textContent())?.trim().toLowerCase()).toBe(
+		expected.category
+	);
+	expect((await page.getByTestId('reveal-outcome').textContent())?.trim()).toBe(
+		OUTCOME_TEXT[expected.outcome]
+	);
+	expect((await page.getByTestId('reveal-role').textContent())?.trim()).toBe(
+		`You were ${expected.role}`
+	);
+	await expect(page.getByTestId('drawing-canvas')).toBeVisible();
+	if (expected.blankBaseline !== undefined) {
+		expect(await nonBackgroundPixels(page)).toBeGreaterThan(expected.blankBaseline + 500);
+	}
+	await expectNoTextEntry(page);
+}
+
+test('two isolated browser contexts play a full match with labels, bets, reveal, results, replay, and no-bet', async ({
 	browser
 }) => {
+	mkdirSync(EVIDENCE_DIR, { recursive: true });
 	const contextA = await browser.newContext({ viewport: MOBILE_VIEWPORT });
 	const contextB = await browser.newContext({ viewport: MOBILE_VIEWPORT });
 	const pageA = await contextA.newPage();
@@ -71,7 +155,7 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 		await expect(gameB).toHaveAttribute('data-connection', 'online');
 
 		for (const page of [pageA, pageB]) {
-			expect(await page.locator('input, textarea, [contenteditable="true"]').count()).toBe(0);
+			await expectNoTextEntry(page);
 			const horizontalOverflow = await page.evaluate(
 				() => document.documentElement.scrollWidth > window.innerWidth + 1
 			);
@@ -86,6 +170,10 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 		await expect(gameA).toHaveAttribute('data-phase', 'matched');
 		await expect(gameB).toHaveAttribute('data-phase', 'matched');
 
+		const match1Id = await gameA.getAttribute('data-match-id');
+		expect(match1Id).toBeTruthy();
+		expect(await gameB.getAttribute('data-match-id')).toBe(match1Id);
+
 		const aliasA = (await pageA.getByTestId('alias-you').innerText()).trim();
 		const aliasB = (await pageB.getByTestId('alias-you').innerText()).trim();
 		expect(aliasA.length).toBeGreaterThan(0);
@@ -94,25 +182,30 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 		await expect(pageA.getByTestId('alias-opponent')).toHaveText(aliasB);
 		await expect(pageB.getByTestId('alias-opponent')).toHaveText(aliasA);
 
+		const tokenA = await readToken(pageA);
+		const tokenB = await readToken(pageB);
+		expect(tokenA.length).toBeGreaterThan(0);
+		expect(tokenB.length).toBeGreaterThan(0);
+
 		const categoryA = (await pageA.getByTestId('category').innerText()).trim().toLowerCase();
 		const categoryB = (await pageB.getByTestId('category').innerText()).trim().toLowerCase();
 		expect(categoryA.length).toBeGreaterThan(0);
 		expect(categoryA).toBe(categoryB);
+		const category1 = categoryA;
 
-		const roleA = (await pageA.getByTestId('role-badge').innerText()).trim().toLowerCase();
-		const roleB = (await pageB.getByTestId('role-badge').innerText()).trim().toLowerCase();
-		expect(roleA).not.toBe(roleB);
-		const aIsScribbler = roleA.includes('scribbl');
+		const role1A = await roleName(pageA);
+		const role1B = await roleName(pageB);
+		expect(role1A).not.toBe(role1B);
+		const aIsScribbler = role1A === 'Scribbler';
 		const pageScribbler = aIsScribbler ? pageA : pageB;
 		const pageFinisher = aIsScribbler ? pageB : pageA;
 		const gameScribbler = aIsScribbler ? gameA : gameB;
 		const gameFinisher = aIsScribbler ? gameB : gameA;
 		const scribblerAlias = aIsScribbler ? aliasA : aliasB;
 		const finisherAlias = aIsScribbler ? aliasB : aliasA;
-		const evidence = (name: string) => `test-artifacts/evidence/${name}.png`;
 		await Promise.all([
-			pageA.screenshot({ path: evidence('01-matched-a'), fullPage: true }),
-			pageB.screenshot({ path: evidence('01-matched-b'), fullPage: true })
+			pageA.screenshot({ path: evidencePath('01-matched-a'), fullPage: true }),
+			pageB.screenshot({ path: evidencePath('01-matched-b'), fullPage: true })
 		]);
 
 		await expect(gameScribbler).toHaveAttribute('data-phase', 'round1_scribble', {
@@ -137,8 +230,8 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 			.poll(() => nonBackgroundPixels(pageFinisher), { timeout: 1_000 })
 			.toBeLessThan(blankFinisher + 100);
 		await Promise.all([
-			pageScribbler.screenshot({ path: evidence('02-scribble-active'), fullPage: true }),
-			pageFinisher.screenshot({ path: evidence('02-scribble-locked'), fullPage: true })
+			pageScribbler.screenshot({ path: evidencePath('02-scribble-active'), fullPage: true }),
+			pageFinisher.screenshot({ path: evidencePath('02-scribble-locked'), fullPage: true })
 		]);
 
 		await dragOnCanvas(pageFinisher, [
@@ -179,10 +272,11 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 			.poll(() => nonBackgroundPixels(pageScribbler), { timeout: 3_000 })
 			.toBeGreaterThan(drawStartScribbler + 400);
 		await Promise.all([
-			pageFinisher.screenshot({ path: evidence('03-draw-active'), fullPage: true }),
-			pageScribbler.screenshot({ path: evidence('03-draw-live-watch'), fullPage: true })
+			pageFinisher.screenshot({ path: evidencePath('03-draw-active'), fullPage: true }),
+			pageScribbler.screenshot({ path: evidencePath('03-draw-live-watch'), fullPage: true })
 		]);
 
+		await pageScribbler.waitForTimeout(300);
 		const lockedBefore = await nonBackgroundPixels(pageScribbler);
 		await dragOnCanvas(pageScribbler, [
 			[0.15, 0.85],
@@ -199,7 +293,7 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 		await expect(pageFinisher.getByTestId('alias-you')).toHaveText(finisherAlias);
 		await expect(pageFinisher.getByTestId('alias-opponent')).toHaveText(scribblerAlias);
 		await expect(finisherCanvas).toHaveAttribute('data-can-draw', 'true');
-		await pageFinisher.screenshot({ path: evidence('04-reconnected-draw'), fullPage: true });
+		await pageFinisher.screenshot({ path: evidencePath('04-reconnected-draw'), fullPage: true });
 
 		const afterReload = await nonBackgroundPixels(pageFinisher);
 		expect(afterReload).toBeGreaterThanOrEqual(beforeReload - 200);
@@ -241,7 +335,7 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 		await expect(pageScribbler.getByTestId('alias-you')).toHaveText(scribblerAlias);
 		await expect(pageScribbler.getByTestId('alias-opponent')).toHaveText(finisherAlias);
 		await expect(scribblerCanvas).toHaveAttribute('data-can-draw', 'false');
-		await pageScribbler.screenshot({ path: evidence('05-watcher-reconnected'), fullPage: true });
+		await pageScribbler.screenshot({ path: evidencePath('05-watcher-reconnected'), fullPage: true });
 
 		const watcherAfterReconnect = await nonBackgroundPixels(pageScribbler);
 		expect(watcherAfterReconnect).toBeGreaterThan(blankScribbler + 500);
@@ -252,6 +346,433 @@ test('two isolated browser contexts queue, match, draw live, stay locked, and re
 		await expect
 			.poll(() => nonBackgroundPixels(pageScribbler), { timeout: 3_000 })
 			.toBeGreaterThan(watcherAfterReconnect + 200);
+
+		// Round 1 draw submissions: role-specific controls, privacy before reveal, normalization.
+		await expect(gameScribbler).toHaveAttribute('data-phase', 'round1_draw');
+		await expect(gameFinisher).toHaveAttribute('data-phase', 'round1_draw');
+
+		const finisherLabelInput = pageFinisher.getByTestId('label-input');
+		const finisherLabelSubmit = pageFinisher.getByTestId('label-submit');
+		const finisherLabelSubmitted = pageFinisher.getByTestId('label-submitted');
+		await expect(finisherLabelInput).toBeVisible();
+		await expect(finisherLabelSubmit).toBeVisible();
+		expect(await pageFinisher.getByTestId('bet-input').count()).toBe(0);
+		expect(await pageFinisher.getByTestId('bet-submit').count()).toBe(0);
+		expect(await pageFinisher.getByTestId('bet-submitted').count()).toBe(0);
+
+		const scribblerBetInput = pageScribbler.getByTestId('bet-input');
+		const scribblerBetSubmit = pageScribbler.getByTestId('bet-submit');
+		const scribblerBetSubmitted = pageScribbler.getByTestId('bet-submitted');
+		await expect(scribblerBetInput).toBeVisible();
+		await expect(scribblerBetSubmit).toBeVisible();
+		expect(await pageScribbler.getByTestId('label-input').count()).toBe(0);
+		expect(await pageScribbler.getByTestId('label-submit').count()).toBe(0);
+		expect(await pageScribbler.getByTestId('label-submitted').count()).toBe(0);
+
+		for (const page of [pageA, pageB]) {
+			expect(await page.getByTestId('round-result').count()).toBe(0);
+			expect(await page.locator('[data-testid^="round-summary-"]').count()).toBe(0);
+		}
+
+		await finisherLabelInput.fill('Velvet Cat');
+		await finisherLabelSubmit.click();
+		await expect(finisherLabelSubmitted).toBeVisible();
+		await scribblerBetInput.fill('  velvet   cat  ');
+		await scribblerBetSubmit.click();
+		await expect(scribblerBetSubmitted).toBeVisible();
+
+		await expect(finisherLabelInput).toBeDisabled();
+		await expect(finisherLabelSubmit).toBeDisabled();
+		await expect(scribblerBetInput).toBeDisabled();
+		await expect(scribblerBetSubmit).toBeDisabled();
+		expect((await finisherLabelSubmitted.textContent()) ?? '').toContain('Velvet Cat');
+		expect((await scribblerBetSubmitted.textContent()) ?? '').toContain('velvet   cat');
+
+		const scribblerRound1Dom = await bodyAndInputText(pageScribbler);
+		expect(scribblerRound1Dom).not.toContain('Velvet Cat');
+		const finisherRound1Dom = await bodyAndInputText(pageFinisher);
+		expect(finisherRound1Dom).not.toContain('velvet   cat');
+
+		for (const page of [pageA, pageB]) {
+			expect(await page.getByTestId('round-result').count()).toBe(0);
+			expect(await page.locator('[data-testid^="round-summary-"]').count()).toBe(0);
+			expect(await page.getByTestId('reveal-label').count()).toBe(0);
+			expect(await page.getByTestId('reveal-guess').count()).toBe(0);
+		}
+
+		await Promise.all([
+			screenshot(pageFinisher, '06-round1-submitted-finisher'),
+			screenshot(pageScribbler, '06-round1-submitted-scribbler')
+		]);
+
+		// Round 1 reveal.
+		await expect(gameA).toHaveAttribute('data-phase', 'round1_reveal', { timeout: 60_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round1_reveal');
+		await expectReveal(pageFinisher, {
+			outcome: 'correct',
+			label: 'Velvet Cat',
+			guess: 'velvet   cat',
+			category: category1,
+			role: 'Finisher',
+			blankBaseline: blankFinisher
+		});
+		await expectReveal(pageScribbler, {
+			outcome: 'correct',
+			label: 'Velvet Cat',
+			guess: 'velvet   cat',
+			category: category1,
+			role: 'Scribbler',
+			blankBaseline: blankScribbler
+		});
+		await Promise.all([
+			screenshot(pageA, '07-round1-reveal-a'),
+			screenshot(pageB, '07-round1-reveal-b')
+		]);
+
+		// Round 2: roles swap, new category, reset submissions, new label/guess, privacy.
+		await expect(gameA).toHaveAttribute('data-phase', 'round2_scribble', { timeout: 15_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round2_scribble');
+
+		const role2A = await roleName(pageA);
+		const role2B = await roleName(pageB);
+		expect(role2A).not.toBe(role1A);
+		expect(role2B).not.toBe(role1B);
+		expect(role2A).toBe(role1B);
+		expect(role2B).toBe(role1A);
+		await expect(pageA.getByTestId('alias-you')).toHaveText(aliasA);
+		await expect(pageA.getByTestId('alias-opponent')).toHaveText(aliasB);
+		await expect(pageB.getByTestId('alias-you')).toHaveText(aliasB);
+		await expect(pageB.getByTestId('alias-opponent')).toHaveText(aliasA);
+
+		const pageRound2Scribbler = pageScribbler === pageA ? pageB : pageA;
+		const pageRound2Finisher = pageScribbler === pageA ? pageA : pageB;
+		const gameRound2Scribbler = gameScribbler === gameA ? gameB : gameA;
+		const gameRound2Finisher = gameScribbler === gameA ? gameA : gameB;
+		expect(await roleName(pageRound2Scribbler)).toBe('Scribbler');
+		expect(await roleName(pageRound2Finisher)).toBe('Finisher');
+
+		const category2Raw = (
+			await pageRound2Scribbler.getByTestId('category').innerText()
+		)
+			.trim()
+			.toLowerCase();
+		expect(category2Raw.length).toBeGreaterThan(0);
+		expect(category2Raw).not.toBe(category1);
+		const category2 = category2Raw;
+
+		await expect(pageRound2Scribbler.getByTestId('drawing-canvas')).toHaveAttribute(
+			'data-can-draw',
+			'true'
+		);
+		await expect(pageRound2Finisher.getByTestId('drawing-canvas')).toHaveAttribute(
+			'data-can-draw',
+			'false'
+		);
+		const round2BlankScribbler = await nonBackgroundPixels(pageRound2Scribbler);
+		const round2BlankFinisher = await nonBackgroundPixels(pageRound2Finisher);
+		await drawScribble(pageRound2Scribbler);
+		await expect
+			.poll(() => nonBackgroundPixels(pageRound2Scribbler), { timeout: 3_000 })
+			.toBeGreaterThan(round2BlankScribbler + 500);
+		await pageRound2Finisher.waitForTimeout(300);
+		expect(await nonBackgroundPixels(pageRound2Finisher)).toBeLessThan(
+			round2BlankFinisher + 100
+		);
+
+		await expect(gameA).toHaveAttribute('data-phase', 'round2_draw', { timeout: 22_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round2_draw');
+		await expect(pageRound2Scribbler.getByTestId('drawing-canvas')).toHaveAttribute(
+			'data-can-draw',
+			'false'
+		);
+		await expect(pageRound2Finisher.getByTestId('drawing-canvas')).toHaveAttribute(
+			'data-can-draw',
+			'true'
+		);
+		expect(await nonBackgroundPixels(pageRound2Scribbler)).toBeGreaterThan(
+			round2BlankScribbler + 500
+		);
+		expect(await nonBackgroundPixels(pageRound2Finisher)).toBeGreaterThan(
+			round2BlankFinisher + 500
+		);
+		const round2CategoryFinisher = (
+			await pageRound2Finisher.getByTestId('category').innerText()
+		)
+			.trim()
+			.toLowerCase();
+		expect(round2CategoryFinisher).toBe(category2);
+
+		const round2DrawStartFinisher = await nonBackgroundPixels(pageRound2Finisher);
+		const round2DrawStartScribbler = await nonBackgroundPixels(pageRound2Scribbler);
+		await drawFinishStroke(pageRound2Finisher);
+		await expect
+			.poll(() => nonBackgroundPixels(pageRound2Finisher), { timeout: 3_000 })
+			.toBeGreaterThan(round2DrawStartFinisher + 400);
+		await expect
+			.poll(() => nonBackgroundPixels(pageRound2Scribbler), { timeout: 3_000 })
+			.toBeGreaterThan(round2DrawStartScribbler + 400);
+
+		const round2LabelInput = pageRound2Finisher.getByTestId('label-input');
+		const round2LabelSubmit = pageRound2Finisher.getByTestId('label-submit');
+		const round2LabelSubmitted = pageRound2Finisher.getByTestId('label-submitted');
+		const round2BetInput = pageRound2Scribbler.getByTestId('bet-input');
+		const round2BetSubmit = pageRound2Scribbler.getByTestId('bet-submit');
+		const round2BetSubmitted = pageRound2Scribbler.getByTestId('bet-submitted');
+		await expect(round2LabelInput).toBeVisible();
+		await expect(round2LabelInput).toBeEnabled();
+		expect(await round2LabelInput.inputValue()).toBe('');
+		await expect(round2LabelSubmit).toBeEnabled();
+		expect(await pageRound2Finisher.getByTestId('bet-input').count()).toBe(0);
+		expect(await pageRound2Finisher.getByTestId('bet-submit').count()).toBe(0);
+		await expect(round2BetInput).toBeVisible();
+		await expect(round2BetInput).toBeEnabled();
+		expect(await round2BetInput.inputValue()).toBe('');
+		await expect(round2BetSubmit).toBeEnabled();
+		expect(await pageRound2Scribbler.getByTestId('label-input').count()).toBe(0);
+		expect(await pageRound2Scribbler.getByTestId('label-submit').count()).toBe(0);
+		expect(await round2LabelSubmitted.count()).toBe(0);
+		expect(await round2BetSubmitted.count()).toBe(0);
+		for (const page of [pageA, pageB]) {
+			expect(await page.getByTestId('round-result').count()).toBe(0);
+			expect(await page.locator('[data-testid^="round-summary-"]').count()).toBe(0);
+		}
+		expect(await bodyAndInputText(pageRound2Scribbler)).not.toContain('Velvet Cat');
+		expect(await bodyAndInputText(pageRound2Finisher)).not.toContain('velvet   cat');
+
+		await round2LabelInput.fill('Mismatch One');
+		await round2LabelSubmit.click();
+		await expect(round2LabelSubmitted).toBeVisible();
+		await round2BetInput.fill('Mismatch Two');
+		await round2BetSubmit.click();
+		await expect(round2BetSubmitted).toBeVisible();
+		await expect(round2LabelInput).toBeDisabled();
+		await expect(round2LabelSubmit).toBeDisabled();
+		await expect(round2BetInput).toBeDisabled();
+		await expect(round2BetSubmit).toBeDisabled();
+
+		expect(await bodyAndInputText(pageRound2Scribbler)).not.toContain('Mismatch One');
+		expect(await bodyAndInputText(pageRound2Finisher)).not.toContain('Mismatch Two');
+		for (const page of [pageA, pageB]) {
+			expect(await page.getByTestId('round-result').count()).toBe(0);
+			expect(await page.locator('[data-testid^="round-summary-"]').count()).toBe(0);
+		}
+		await Promise.all([
+			screenshot(pageRound2Finisher, '08-round2-draw-finisher'),
+			screenshot(pageRound2Scribbler, '08-round2-draw-scribbler')
+		]);
+
+		// Round 2 reveal.
+		await expect(gameA).toHaveAttribute('data-phase', 'round2_reveal', { timeout: 60_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round2_reveal');
+		await expectReveal(pageRound2Finisher, {
+			outcome: 'incorrect',
+			label: 'Mismatch One',
+			guess: 'Mismatch Two',
+			category: category2,
+			role: 'Finisher',
+			blankBaseline: round2BlankFinisher
+		});
+		await expectReveal(pageRound2Scribbler, {
+			outcome: 'incorrect',
+			label: 'Mismatch One',
+			guess: 'Mismatch Two',
+			category: category2,
+			role: 'Scribbler',
+			blankBaseline: round2BlankScribbler
+		});
+		await Promise.all([
+			screenshot(pageA, '09-round2-reveal-a'),
+			screenshot(pageB, '09-round2-reveal-b')
+		]);
+
+		// Complete: both round summaries, no numeric score, no inputs.
+		await expect(gameA).toHaveAttribute('data-phase', 'complete', { timeout: 15_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'complete');
+		for (const page of [pageA, pageB]) {
+			const summary1 = page.getByTestId('round-summary-1');
+			const summary2 = page.getByTestId('round-summary-2');
+			await expect(summary1).toBeVisible();
+			await expect(summary1).toHaveAttribute('data-outcome', 'correct');
+			await expect(summary2).toBeVisible();
+			await expect(summary2).toHaveAttribute('data-outcome', 'incorrect');
+			const summary1Text = (await summary1.textContent()) ?? '';
+			expect(summary1Text).toContain('Velvet Cat');
+			expect(summary1Text).toContain('velvet   cat');
+			expect(summary1Text.toLowerCase()).toContain(category1);
+			expect(summary1Text).toContain('Correct');
+			const summary2Text = (await summary2.textContent()) ?? '';
+			expect(summary2Text).toContain('Mismatch One');
+			expect(summary2Text).toContain('Mismatch Two');
+			expect(summary2Text.toLowerCase()).toContain(category2);
+			expect(summary2Text).toContain('Incorrect');
+			await expect(page.getByTestId('play-again-button')).toBeVisible();
+			await expectNoTextEntry(page);
+			const bodyText = await page.locator('body').innerText();
+			expect(bodyText).not.toMatch(/\bscore\b/i);
+			expect(bodyText).not.toMatch(/\b[0-2]\s*[\/–-]\s*[0-2]\b/);
+		}
+		await Promise.all([
+			screenshot(pageA, '10-complete-a'),
+			screenshot(pageB, '10-complete-b')
+		]);
+
+		// Play again: new match id, matched phase, roles/aliases recorded.
+		await Promise.all([
+			pageA.getByTestId('play-again-button').click(),
+			pageB.getByTestId('play-again-button').click()
+		]);
+		await expect(gameA).toHaveAttribute('data-phase', 'matched', { timeout: 8_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'matched');
+		const match2Id = await gameA.getAttribute('data-match-id');
+		expect(match2Id).toBeTruthy();
+		expect(match2Id).not.toBe(match1Id);
+		expect(await gameB.getAttribute('data-match-id')).toBe(match2Id);
+
+		const alias2A = (await pageA.getByTestId('alias-you').innerText()).trim();
+		const alias2B = (await pageB.getByTestId('alias-you').innerText()).trim();
+		expect(alias2A.length).toBeGreaterThan(0);
+		expect(alias2B.length).toBeGreaterThan(0);
+		expect(alias2A).not.toBe(alias2B);
+		await expect(pageA.getByTestId('alias-opponent')).toHaveText(alias2B);
+		await expect(pageB.getByTestId('alias-opponent')).toHaveText(alias2A);
+
+		const roleMatch2A = await roleName(pageA);
+		const roleMatch2B = await roleName(pageB);
+		expect(roleMatch2A).not.toBe(roleMatch2B);
+		await Promise.all([
+			screenshot(pageA, '11-play-again-a'),
+			screenshot(pageB, '11-play-again-b')
+		]);
+
+		// Second match, round 1 draw: only the label is submitted, so reveal is no_bet.
+		await expect(gameA).toHaveAttribute('data-phase', 'round1_scribble', { timeout: 8_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round1_scribble');
+		await expect(gameA).toHaveAttribute('data-phase', 'round1_draw', { timeout: 22_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round1_draw');
+
+		const pageMatch2Finisher = roleMatch2A === 'Finisher' ? pageA : pageB;
+		const pageMatch2Scribbler = roleMatch2A === 'Finisher' ? pageB : pageA;
+		expect(await roleName(pageMatch2Finisher)).toBe('Finisher');
+		expect(await roleName(pageMatch2Scribbler)).toBe('Scribbler');
+		const categoryMatch2Finisher = (
+			await pageMatch2Finisher.getByTestId('category').innerText()
+		)
+			.trim()
+			.toLowerCase();
+		const categoryMatch2Scribbler = (
+			await pageMatch2Scribbler.getByTestId('category').innerText()
+		)
+			.trim()
+			.toLowerCase();
+		expect(categoryMatch2Finisher.length).toBeGreaterThan(0);
+		expect(categoryMatch2Finisher).toBe(categoryMatch2Scribbler);
+		const categoryMatch2 = categoryMatch2Finisher;
+
+		const match2LabelInput = pageMatch2Finisher.getByTestId('label-input');
+		const match2LabelSubmit = pageMatch2Finisher.getByTestId('label-submit');
+		await expect(match2LabelInput).toBeVisible();
+		const match2BetInput = pageMatch2Scribbler.getByTestId('bet-input');
+		await expect(match2BetInput).toBeVisible();
+		expect(await match2BetInput.inputValue()).toBe('');
+		await match2LabelInput.fill('Solo Label');
+		await match2LabelSubmit.click();
+		await expect(pageMatch2Finisher.getByTestId('label-submitted')).toBeVisible();
+		await expect(match2LabelInput).toBeDisabled();
+		expect(await pageMatch2Scribbler.getByTestId('bet-submitted').count()).toBe(0);
+		await expect(match2BetInput).toBeEnabled();
+		expect(await bodyAndInputText(pageMatch2Scribbler)).not.toContain('Solo Label');
+		expect(await pageMatch2Finisher.getByTestId('round-result').count()).toBe(0);
+		await Promise.all([
+			screenshot(pageMatch2Finisher, '12-nobet-submitted-finisher'),
+			screenshot(pageMatch2Scribbler, '12-nobet-waiting-scribbler')
+		]);
+
+		await expect(gameA).toHaveAttribute('data-phase', 'round1_reveal', { timeout: 60_000 });
+		await expect(gameB).toHaveAttribute('data-phase', 'round1_reveal');
+		await expectReveal(pageMatch2Finisher, {
+			outcome: 'no_bet',
+			label: 'Solo Label',
+			guess: 'No bet',
+			category: categoryMatch2,
+			role: 'Finisher'
+		});
+		await expectReveal(pageMatch2Scribbler, {
+			outcome: 'no_bet',
+			label: 'Solo Label',
+			guess: 'No bet',
+			category: categoryMatch2,
+			role: 'Scribbler'
+		});
+		await Promise.all([
+			screenshot(pageA, '13-nobet-reveal-a'),
+			screenshot(pageB, '13-nobet-reveal-b')
+		]);
+
+		// Evidence for SQLite verification against observed browser state.
+		const browserState = {
+			match1: {
+				id: match1Id,
+				contexts: {
+					a: {
+						alias: aliasA,
+						token: tokenA,
+						tokenHash: sha256Hex(tokenA),
+						roleRound1: role1A,
+						roleRound2: role2A
+					},
+					b: {
+						alias: aliasB,
+						token: tokenB,
+						tokenHash: sha256Hex(tokenB),
+						roleRound1: role1B,
+						roleRound2: role2B
+					}
+				},
+				round1: {
+					category: category1,
+					label: 'Velvet Cat',
+					guess: 'velvet   cat',
+					outcome: 'correct'
+				},
+				round2: {
+					category: category2,
+					label: 'Mismatch One',
+					guess: 'Mismatch Two',
+					outcome: 'incorrect'
+				},
+				expectedStrokes: {
+					round1: { scribble: 1, finish: 3 },
+					round2: { scribble: 1, finish: 1 }
+				}
+			},
+			match2: {
+				id: match2Id,
+				contexts: {
+					a: {
+						alias: alias2A,
+						token: tokenA,
+						tokenHash: sha256Hex(tokenA),
+						roleRound1: roleMatch2A
+					},
+					b: {
+						alias: alias2B,
+						token: tokenB,
+						tokenHash: sha256Hex(tokenB),
+						roleRound1: roleMatch2B
+					}
+				},
+				round1: {
+					category: categoryMatch2,
+					label: 'Solo Label',
+					guess: null,
+					outcome: 'no_bet'
+				}
+			}
+		};
+		writeFileSync(
+			join(EVIDENCE_DIR, 'browser-state.json'),
+			`${JSON.stringify(browserState, null, 2)}\n`
+		);
 	} finally {
 		await contextA.close();
 		await contextB.close();

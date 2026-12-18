@@ -11,7 +11,7 @@ export default defineConfig({
 	testMatch: '**/*.e2e.ts',
 	fullyParallel: false,
 	workers: 1,
-	timeout: 120_000,
+	timeout: 300_000,
 	expect: { timeout: 10_000 },
 	reporter: [['list']],
 	use: {
@@ -25,7 +25,8 @@ export default defineConfig({
 			command: 'bun --bun run server',
 			env: {
 				DOODLE_PORT: String(GAME_PORT),
-				DOODLE_HOST: HOST
+				DOODLE_HOST: HOST,
+				DOODLE_DB_PATH: '.verify/doodle-verify.db'
 			},
 			url: `http://${HOST}:${GAME_PORT}/health`,
 			reuseExistingServer,
