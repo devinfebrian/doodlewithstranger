@@ -1,0 +1,14 @@
+{
+	"extends": "$app/tsconfig",
+	"compilerOptions": {
+		"strict": true
+	},
+	"include": [
+		"src",
+		"server",
+		"e2e",
+		".cursor/skills/verify-doodle/scripts",
+		"vite.config.ts",
+		"playwright.config.ts"
+	]
+}
