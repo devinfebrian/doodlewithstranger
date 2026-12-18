@@ -133,6 +133,18 @@ export class GameSession {
 		this.send({ type: 'queue_leave' });
 	}
 
+	submitLabel(label: string): void {
+		if (!this.isOpen()) return;
+		this.clearServerError();
+		this.send({ type: 'label_submit', label });
+	}
+
+	submitBet(guess: string): void {
+		if (!this.isOpen()) return;
+		this.clearServerError();
+		this.send({ type: 'bet_submit', guess });
+	}
+
 	destroy(): void {
 		if (this.destroyed) return;
 		this.destroyed = true;

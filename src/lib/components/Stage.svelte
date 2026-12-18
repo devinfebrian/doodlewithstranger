@@ -1,13 +1,21 @@
 <script lang="ts">
-	import { roundForPhase, type MatchView } from '#lib/protocol.ts';
+	import { roundForPhase, type MatchView, type RoundOutcome } from '#lib/protocol.ts';
 	import type { GameSession } from '#lib/client/session.svelte.ts';
 	import Countdown from './Countdown.svelte';
 	import DrawingCanvas from './DrawingCanvas.svelte';
+	import SubmissionForm from './SubmissionForm.svelte';
 
 	interface Props {
 		session: GameSession;
 		match: MatchView;
 	}
+
+	const OUTCOME_TEXT: Record<RoundOutcome, string> = {
+		correct: 'Correct — the guess matched the label.',
+		incorrect: 'Incorrect — the guess did not match the label.',
+		no_label: 'No label submitted in time.',
+		no_bet: 'No bet placed.'
+	};
 
 	let { session, match }: Props = $props();
 
@@ -25,6 +33,21 @@
 	let online = $derived(session.status === 'online');
 	let showCategory = $derived(match.category !== null && !(isScribble && !isScribbler));
 	let hasTimer = $derived(session.remainingSeconds !== null);
+	let result = $derived(match.roundResult);
+	let completedRounds = $derived(
+		[...match.completedRounds].sort((first, second) => first.round - second.round)
+	);
+	let revealRoleText = $derived(`You were ${roleLabel}`);
+	let abandonedMessage = $derived(
+		match.abandonedReason === 'persistence'
+			? 'This match ended because it could not be saved. You can start a new one.'
+			: 'A player lost connection.'
+	);
+
+	function roleInRound(roundNumber: number): string {
+		const scribbler = roundNumber === 2 ? isScribbler : !isScribbler;
+		return scribbler ? 'Scribbler' : 'Finisher';
+	}
 
 	let phaseLabel = $derived.by(() => {
 		if (isMatched) return 'Ready';
@@ -139,8 +162,77 @@
 		</div>
 	{/if}
 
+	{#if isDraw}
+		{#key `${match.id}:${round}`}
+			<SubmissionForm {session} {match} />
+		{/key}
+	{/if}
+
+	{#if isReveal && result}
+		<article
+			class="result-card"
+			data-testid="round-result"
+			data-outcome={result.outcome}
+			aria-label={`Round ${result.round} result`}
+		>
+			<h2 class="card-title">Round {result.round} result</h2>
+			<dl class="result-grid">
+				<div class="result-row">
+					<dt>Category</dt>
+					<dd data-testid="reveal-category">{result.category}</dd>
+				</div>
+				<div class="result-row">
+					<dt>Label</dt>
+					<dd data-testid="reveal-label">{result.label ?? 'No label'}</dd>
+				</div>
+				<div class="result-row">
+					<dt>Guess</dt>
+					<dd data-testid="reveal-guess">{result.guess ?? 'No bet'}</dd>
+				</div>
+				<div class="result-row">
+					<dt>Outcome</dt>
+					<dd data-testid="reveal-outcome">{OUTCOME_TEXT[result.outcome]}</dd>
+				</div>
+			</dl>
+			<p class="result-role" data-testid="reveal-role">{revealRoleText}</p>
+		</article>
+	{/if}
+
+	{#if isComplete}
+		<section class="summaries" aria-label="Round summaries">
+			{#each completedRounds as item (item.round)}
+				<article
+					class="result-card summary-card"
+					data-testid={`round-summary-${item.round}`}
+					data-outcome={item.outcome}
+				>
+					<h2 class="card-title">Round {item.round}</h2>
+					<dl class="result-grid">
+						<div class="result-row">
+							<dt>Category</dt>
+							<dd>{item.category}</dd>
+						</div>
+						<div class="result-row">
+							<dt>Label</dt>
+							<dd>{item.label ?? 'No label'}</dd>
+						</div>
+						<div class="result-row">
+							<dt>Guess</dt>
+							<dd>{item.guess ?? 'No bet'}</dd>
+						</div>
+						<div class="result-row">
+							<dt>Outcome</dt>
+							<dd>{OUTCOME_TEXT[item.outcome]}</dd>
+						</div>
+					</dl>
+					<p class="result-role">You were {roleInRound(item.round)}</p>
+				</article>
+			{/each}
+		</section>
+	{/if}
+
 	{#if isAbandoned}
-		<p class="abandoned" data-testid="abandoned-message">A player lost connection.</p>
+		<p class="abandoned" data-testid="abandoned-message">{abandonedMessage}</p>
 	{/if}
 
 	{#if hasTimer}
@@ -339,11 +431,84 @@
 		margin: 0 auto;
 	}
 
+	.result-card {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		width: 100%;
+		max-width: 460px;
+		margin: 0 auto;
+		padding: 12px 14px;
+		border: 2px solid var(--ink);
+		border-radius: var(--radius-md);
+		background: var(--paper-bright);
+		box-shadow: 4px 5px 0 rgba(28, 25, 22, 0.14);
+		min-width: 0;
+	}
+
+	.card-title {
+		font-family: var(--font-display);
+		font-size: 1.15rem;
+		font-weight: 800;
+		color: var(--ink);
+	}
+
+	.result-grid {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		margin: 0;
+		min-width: 0;
+	}
+
+	.result-row {
+		display: grid;
+		grid-template-columns: minmax(62px, auto) minmax(0, 1fr);
+		gap: 8px;
+		align-items: baseline;
+		min-width: 0;
+	}
+
+	.result-row dt {
+		font-size: 0.64rem;
+		font-weight: 700;
+		letter-spacing: 0.1em;
+		text-transform: uppercase;
+		color: var(--ink-mute);
+	}
+
+	.result-row dd {
+		margin: 0;
+		font-size: 0.9rem;
+		font-weight: 600;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+		min-width: 0;
+	}
+
+	.result-role {
+		font-size: 0.8rem;
+		font-weight: 700;
+		color: var(--accent-deep);
+	}
+
+	.summaries {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		width: 100%;
+		max-width: 460px;
+		margin: 0 auto;
+		min-width: 0;
+	}
+
 	.abandoned {
 		text-align: center;
 		font-size: 1rem;
 		font-weight: 600;
 		color: var(--ink-soft);
+		max-width: 36ch;
+		overflow-wrap: anywhere;
 	}
 
 	.actions {

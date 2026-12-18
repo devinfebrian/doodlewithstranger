@@ -1,8 +1,13 @@
+import { createHash } from 'node:crypto';
+import { answersMatch, normalizeAnswer } from '../src/lib/normalize';
 import {
 	MAX_BATCH_POINTS,
+	MAX_BET_LENGTH,
+	MAX_LABEL_LENGTH,
 	MAX_POINTS_PER_ROUND,
 	MAX_POINTS_PER_STROKE,
 	MAX_STROKES_PER_ROUND,
+	MAX_SUBMISSION_RAW_LENGTH,
 	drawKindForPhase,
 	type ClientMessage,
 	type DrawKind,
@@ -12,7 +17,10 @@ import {
 	type PlayerId,
 	type ReconnectToken,
 	type RoundNumber,
+	type RoundOutcome,
+	type RoundResultView,
 	type RoundRole,
+	type SelfSubmissionView,
 	type ServerErrorCode,
 	type ServerMessage,
 	type Snapshot,
@@ -21,6 +29,16 @@ import {
 	type StrokePoint,
 	type StrokeView
 } from '../src/lib/protocol';
+import type {
+	AbandonedReason,
+	CreateParticipantRecord,
+	GameRepository,
+	MatchStatus,
+	ParticipantRoleRecord,
+	PersistedMatch,
+	PersistedRoundResolution,
+	PersistedStroke
+} from './repository';
 
 export interface EngineOptions {
 	readyMs?: number;
@@ -32,6 +50,7 @@ export interface EngineOptions {
 	rng?: () => number;
 	newId?: () => string;
 	newToken?: () => string;
+	repository?: GameRepository;
 }
 
 export type Effect = { target: PlayerId; message: ServerMessage };
@@ -114,6 +133,20 @@ interface PlayerState {
 	offlineUntil: number | null;
 }
 
+interface SubmissionState {
+	playerId: PlayerId;
+	text: string;
+	normalized: string;
+	submittedAt: number;
+}
+
+interface StrokeMeta {
+	playerId: PlayerId;
+	startedAt: number;
+	updatedAt: number;
+	endedAt: number | null;
+}
+
 interface MatchState {
 	id: MatchId;
 	players: [PlayerId, PlayerId];
@@ -126,14 +159,46 @@ interface MatchState {
 	category: string;
 	phaseStartedAt: number | null;
 	phaseDeadline: number | null;
+	createdAt: number;
+	updatedAt: number;
+	completedAt: number | null;
+	abandonedAt: number | null;
 	round1Strokes: StrokeView[];
 	round2Strokes: StrokeView[];
+	strokeMeta: Map<StrokeId, StrokeMeta>;
 	activeStroke: StrokeView | null;
-	abandonedReason: 'disconnect' | null;
+	labels: [SubmissionState | null, SubmissionState | null];
+	bets: [SubmissionState | null, SubmissionState | null];
+	results: [RoundResultView | null, RoundResultView | null];
+	abandonedReason: AbandonedReason | null;
 }
+
+const NOOP_REPOSITORY: GameRepository = {
+	createMatch() {},
+	saveMatch() {},
+	saveStroke() {},
+	saveLabel() {},
+	saveBet() {},
+	resolveRound() {},
+	close() {}
+};
 
 function isTerminalPhase(phase: GamePhase): boolean {
 	return phase === 'complete' || phase === 'abandoned';
+}
+
+function hashToken(token: string): string {
+	return createHash('sha256').update(token).digest('hex');
+}
+
+function cloneResult(result: RoundResultView): RoundResultView {
+	return {
+		round: result.round,
+		category: result.category,
+		label: result.label,
+		guess: result.guess,
+		outcome: result.outcome
+	};
 }
 
 function randomIndex(rng: () => number, length: number): number {
@@ -180,6 +245,7 @@ export class GameEngine {
 	private readonly rng: () => number;
 	private readonly newId: () => string;
 	private readonly newToken: () => string;
+	private readonly repository: GameRepository;
 
 	private readonly players = new Map<PlayerId, PlayerState>();
 	private readonly playersByToken = new Map<string, PlayerId>();
@@ -198,6 +264,7 @@ export class GameEngine {
 		this.rng = options.rng ?? Math.random;
 		this.newId = options.newId ?? (() => globalThis.crypto.randomUUID());
 		this.newToken = options.newToken ?? (() => globalThis.crypto.randomUUID());
+		this.repository = options.repository ?? NOOP_REPOSITORY;
 	}
 
 	connect(
@@ -286,10 +353,11 @@ export class GameEngine {
 
 		player.online = false;
 		player.offlineUntil = now + this.reconnectGraceMs;
-		if (match.activeStroke !== null && this.canDraw(match, playerId)) {
-			match.activeStroke = null;
-		}
 		this.revision++;
+		if (match.activeStroke !== null && this.canDraw(match, playerId)) {
+			const saved = this.flushActiveStroke(match, now, now, effects);
+			if (!saved) return effects;
+		}
 		this.emitMatchSnapshots(match, now, effects);
 		return effects;
 	}
@@ -319,6 +387,12 @@ export class GameEngine {
 				return effects;
 			case 'stroke_end':
 				this.handleStrokeEnd(player, command.strokeId, now, effects);
+				return effects;
+			case 'label_submit':
+				this.handleSubmission(player, 'label', command.label, now, effects);
+				return effects;
+			case 'bet_submit':
+				this.handleSubmission(player, 'bet', command.guess, now, effects);
 				return effects;
 		}
 		return effects;
@@ -369,7 +443,7 @@ export class GameEngine {
 		this.queue.push(player.id);
 		this.revision++;
 
-		const created = this.pairQueue(now);
+		const created = this.pairQueue(now, effects);
 		for (const match of created) this.emitMatchSnapshots(match, now, effects);
 		this.emitQueueSnapshots(now, effects);
 	}
@@ -434,7 +508,26 @@ export class GameEngine {
 			kind,
 			points: [point]
 		};
+		match.updatedAt = now;
+		const meta: StrokeMeta = {
+			playerId: player.id,
+			startedAt: now,
+			updatedAt: now,
+			endedAt: null
+		};
+		const persisted: PersistedStroke = {
+			matchId: match.id,
+			stroke: cloneStroke(stroke),
+			playerId: player.id,
+			startedAt: meta.startedAt,
+			updatedAt: meta.updatedAt,
+			endedAt: meta.endedAt
+		};
+		if (!this.persistOrAbandon(match, now, effects, () => this.repository.saveStroke(persisted))) {
+			return;
+		}
 		strokes.push(stroke);
+		match.strokeMeta.set(strokeId, meta);
 		match.activeStroke = stroke;
 		this.revision++;
 
@@ -488,7 +581,31 @@ export class GameEngine {
 			y: roundCoordinate(point.y),
 			t
 		}));
+		const meta = match.strokeMeta.get(active.id);
+		if (!meta) {
+			this.failPersistence(match, now, effects);
+			return;
+		}
+		const candidate: StrokeView = {
+			id: active.id,
+			round: active.round,
+			kind: active.kind,
+			points: [...active.points.map(clonePoint), ...points.map(clonePoint)]
+		};
+		const persisted: PersistedStroke = {
+			matchId: match.id,
+			stroke: candidate,
+			playerId: meta.playerId,
+			startedAt: meta.startedAt,
+			updatedAt: now,
+			endedAt: null
+		};
+		if (!this.persistOrAbandon(match, now, effects, () => this.repository.saveStroke(persisted))) {
+			return;
+		}
 		active.points.push(...points);
+		meta.updatedAt = now;
+		match.updatedAt = now;
 		this.revision++;
 
 		if (drawKindForPhase(match.phase) === 'finish') {
@@ -518,6 +635,25 @@ export class GameEngine {
 			return;
 		}
 
+		const meta = match.strokeMeta.get(strokeId);
+		if (!meta) {
+			this.failPersistence(match, now, effects);
+			return;
+		}
+		const persisted: PersistedStroke = {
+			matchId: match.id,
+			stroke: cloneStroke(active),
+			playerId: meta.playerId,
+			startedAt: meta.startedAt,
+			updatedAt: now,
+			endedAt: now
+		};
+		if (!this.persistOrAbandon(match, now, effects, () => this.repository.saveStroke(persisted))) {
+			return;
+		}
+		meta.updatedAt = now;
+		meta.endedAt = now;
+		match.updatedAt = now;
 		match.activeStroke = null;
 		this.revision++;
 
@@ -527,7 +663,85 @@ export class GameEngine {
 		}
 	}
 
-	private pairQueue(now: number): MatchState[] {
+	private handleSubmission(
+		player: PlayerState,
+		kind: 'label' | 'bet',
+		rawText: string,
+		now: number,
+		effects: Effect[]
+	): void {
+		const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
+		if (!match) {
+			this.pushError(player.id, 'wrong_phase', 'Submissions are not allowed right now', effects);
+			return;
+		}
+		if (
+			match.phase === 'round1_reveal' ||
+			match.phase === 'round2_reveal' ||
+			match.phase === 'complete'
+		) {
+			this.pushError(player.id, 'late_submission', 'Submission is late', effects);
+			return;
+		}
+		if (match.phase !== 'round1_draw' && match.phase !== 'round2_draw') {
+			this.pushError(player.id, 'wrong_phase', 'Submissions are not allowed right now', effects);
+			return;
+		}
+		const expectedRole: RoundRole = kind === 'label' ? 'B' : 'A';
+		if (match.roles.get(player.id) !== expectedRole) {
+			this.pushError(player.id, 'wrong_role', 'Not allowed to submit that here', effects);
+			return;
+		}
+		const slot = match.round - 1;
+		const existing = kind === 'label' ? match.labels[slot] : match.bets[slot];
+		if (existing !== null) {
+			this.pushError(player.id, 'duplicate_submission', 'Already submitted', effects);
+			return;
+		}
+		const maxLength = kind === 'label' ? MAX_LABEL_LENGTH : MAX_BET_LENGTH;
+		const text = rawText.trim();
+		if (rawText.length > MAX_SUBMISSION_RAW_LENGTH || text.length < 1 || text.length > maxLength) {
+			this.pushError(player.id, 'invalid_submission', 'Invalid submission', effects);
+			return;
+		}
+		const submission: SubmissionState = {
+			playerId: player.id,
+			text,
+			normalized: normalizeAnswer(text),
+			submittedAt: now
+		};
+		const ok =
+			kind === 'label'
+				? this.persistOrAbandon(match, now, effects, () =>
+						this.repository.saveLabel({
+							matchId: match.id,
+							round: match.round,
+							category: match.category,
+							playerId: player.id,
+							text: submission.text,
+							normalizedText: submission.normalized,
+							submittedAt: submission.submittedAt
+						})
+					)
+				: this.persistOrAbandon(match, now, effects, () =>
+						this.repository.saveBet({
+							matchId: match.id,
+							round: match.round,
+							playerId: player.id,
+							guess: submission.text,
+							normalizedGuess: submission.normalized,
+							submittedAt: submission.submittedAt
+						})
+					);
+		if (!ok) return;
+		if (kind === 'label') match.labels[slot] = submission;
+		else match.bets[slot] = submission;
+		match.updatedAt = now;
+		this.revision++;
+		this.emitMatchSnapshots(match, now, effects);
+	}
+
+	private pairQueue(now: number, effects: Effect[]): MatchState[] {
 		const created: MatchState[] = [];
 		while (this.queue.length >= 2) {
 			const firstIndex = randomIndex(this.rng, this.queue.length);
@@ -574,9 +788,17 @@ export class GameEngine {
 				category: round1Category,
 				phaseStartedAt: now,
 				phaseDeadline: deadline,
+				createdAt: now,
+				updatedAt: now,
+				completedAt: null,
+				abandonedAt: null,
 				round1Strokes: [],
 				round2Strokes: [],
+				strokeMeta: new Map(),
 				activeStroke: null,
+				labels: [null, null],
+				bets: [null, null],
+				results: [null, null],
 				abandonedReason: null
 			};
 
@@ -587,6 +809,28 @@ export class GameEngine {
 
 			this.matches.set(match.id, match);
 			this.revision++;
+			const participants: CreateParticipantRecord[] = [
+				{
+					playerId: roleAId,
+					alias: aliasA,
+					role: 'A',
+					tokenHash: hashToken(roleAPlayer.token)
+				},
+				{
+					playerId: roleBId,
+					alias: aliasB,
+					role: 'B',
+					tokenHash: hashToken(roleBPlayer.token)
+				}
+			];
+			const persisted = this.persistedMatch(match);
+			if (
+				!this.persistOrAbandon(match, now, effects, () =>
+					this.repository.createMatch(persisted, participants)
+				)
+			) {
+				continue;
+			}
 			created.push(match);
 		}
 		return created;
@@ -617,14 +861,14 @@ export class GameEngine {
 			}
 
 			if (phaseDue !== null && phaseDue <= now && (graceDue === null || phaseDue <= graceDue)) {
-				this.transitionMatch(match, phaseDue);
+				if (!this.transitionMatch(match, phaseDue, now, effects)) return;
 				this.emitMatchSnapshots(match, now, effects);
 				if (isTerminalPhase(match.phase)) return;
 				continue;
 			}
 
 			if (graceDue !== null && graceDue <= now) {
-				this.abandonMatch(match);
+				if (!this.abandonMatch(match, graceDue, now, effects)) return;
 				this.emitMatchSnapshots(match, now, effects);
 				return;
 			}
@@ -633,13 +877,27 @@ export class GameEngine {
 		}
 	}
 
-	private transitionMatch(match: MatchState, startAt: number): void {
+	private transitionMatch(
+		match: MatchState,
+		startAt: number,
+		now: number,
+		effects: Effect[]
+	): boolean {
 		const next = NEXT_PHASE[match.phase];
-		if (!next) return;
-
+		if (!next) return true;
+		if (match.activeStroke !== null) {
+			if (!this.flushActiveStroke(match, startAt, now, effects)) return false;
+		}
 		match.phase = next;
 		match.phaseStartedAt = startAt;
-		match.activeStroke = null;
+		match.updatedAt = startAt;
+
+		let roles: ParticipantRoleRecord[] | undefined;
+		let reveal: {
+			slot: 0 | 1;
+			result: RoundResultView;
+			resolution: PersistedRoundResolution;
+		} | null = null;
 
 		if (next === 'round2_scribble') {
 			match.round = 2;
@@ -647,22 +905,202 @@ export class GameEngine {
 			for (const [playerId, role] of match.roles) {
 				match.roles.set(playerId, role === 'A' ? 'B' : 'A');
 			}
+			roles = this.roleRecords(match);
+		}
+
+		if (next === 'round1_reveal' || next === 'round2_reveal') {
+			const round: RoundNumber = next === 'round1_reveal' ? 1 : 2;
+			reveal = this.buildRoundResolution(match, round, startAt);
 		}
 
 		if (next === 'complete') {
 			match.phaseDeadline = null;
+			match.completedAt = startAt;
 		} else {
 			match.phaseDeadline = startAt + this.phaseDuration(next);
 		}
+		match.activeStroke = null;
 		this.revision++;
+
+		const persisted = this.persistedMatch(match);
+		if (reveal !== null) {
+			const currentReveal = reveal;
+			if (
+				!this.persistOrAbandon(match, now, effects, () =>
+					this.repository.resolveRound(currentReveal.resolution, persisted, roles)
+				)
+			) {
+				return false;
+			}
+			match.results[currentReveal.slot] = currentReveal.result;
+			return true;
+		}
+		return this.persistOrAbandon(match, now, effects, () =>
+			this.repository.saveMatch(persisted, roles)
+		);
 	}
 
-	private abandonMatch(match: MatchState): void {
+	private abandonMatch(
+		match: MatchState,
+		at: number,
+		now: number,
+		effects: Effect[]
+	): boolean {
+		if (match.activeStroke !== null) {
+			if (!this.flushActiveStroke(match, at, now, effects)) return false;
+		}
 		match.phase = 'abandoned';
 		match.abandonedReason = 'disconnect';
+		match.abandonedAt = at;
+		match.updatedAt = at;
 		match.phaseDeadline = null;
 		match.activeStroke = null;
 		this.revision++;
+		const persisted = this.persistedMatch(match);
+		return this.persistOrAbandon(match, now, effects, () =>
+			this.repository.saveMatch(persisted, this.roleRecords(match))
+		);
+	}
+
+	private buildRoundResolution(
+		match: MatchState,
+		round: RoundNumber,
+		resolvedAt: number
+	): { slot: 0 | 1; result: RoundResultView; resolution: PersistedRoundResolution } {
+		const slot = (round - 1) as 0 | 1;
+		const label = match.labels[slot];
+		const bet = match.bets[slot];
+		const outcome: RoundOutcome =
+			label === null
+				? 'no_label'
+				: bet === null
+					? 'no_bet'
+					: answersMatch(label.text, bet.text)
+						? 'correct'
+						: 'incorrect';
+		const category = round === 1 ? match.round1Category : match.round2Category;
+		const result: RoundResultView = {
+			round,
+			category,
+			label: label?.text ?? null,
+			guess: bet?.text ?? null,
+			outcome
+		};
+		const betPlayerId =
+			bet?.playerId ??
+			match.players.find((playerId) => match.roles.get(playerId) === 'A') ??
+			match.players[0];
+		const resolution: PersistedRoundResolution = {
+			matchId: match.id,
+			round,
+			category,
+			labelPlayerId: label?.playerId ?? null,
+			labelText: label?.text ?? null,
+			labelNormalized: label?.normalized ?? null,
+			labelSubmittedAt: label?.submittedAt ?? null,
+			betPlayerId,
+			outcome,
+			resolvedAt
+		};
+		return { slot, result, resolution };
+	}
+
+	private flushActiveStroke(
+		match: MatchState,
+		at: number,
+		now: number,
+		effects: Effect[]
+	): boolean {
+		const active = match.activeStroke;
+		if (!active) return true;
+		const meta = match.strokeMeta.get(active.id);
+		if (!meta) {
+			match.activeStroke = null;
+			return true;
+		}
+		const persisted: PersistedStroke = {
+			matchId: match.id,
+			stroke: cloneStroke(active),
+			playerId: meta.playerId,
+			startedAt: meta.startedAt,
+			updatedAt: at,
+			endedAt: at
+		};
+		const ok = this.persistOrAbandon(match, now, effects, () =>
+			this.repository.saveStroke(persisted)
+		);
+		if (ok) {
+			meta.updatedAt = at;
+			meta.endedAt = at;
+			match.updatedAt = at;
+			match.activeStroke = null;
+		}
+		return ok;
+	}
+
+	private persistOrAbandon(
+		match: MatchState,
+		now: number,
+		effects: Effect[],
+		operation: () => void
+	): boolean {
+		try {
+			operation();
+			return true;
+		} catch {
+			this.failPersistence(match, now, effects);
+			return false;
+		}
+	}
+
+	private failPersistence(match: MatchState, now: number, effects: Effect[]): void {
+		match.phase = 'abandoned';
+		match.abandonedReason = 'persistence';
+		match.abandonedAt = now;
+		match.updatedAt = now;
+		match.phaseDeadline = null;
+		match.activeStroke = null;
+		this.revision++;
+		this.emitMatchSnapshots(match, now, effects);
+		for (const playerId of match.players) {
+			this.pushError(playerId, 'persistence_failed', 'Could not save game state', effects);
+		}
+		try {
+			this.repository.saveMatch(this.persistedMatch(match), this.roleRecords(match));
+		} catch {
+			// Best-effort cleanup only; the match is already abandoned in memory.
+		}
+	}
+
+	private persistedMatch(match: MatchState): PersistedMatch {
+		const status: MatchStatus =
+			match.phase === 'complete'
+				? 'complete'
+				: match.phase === 'abandoned'
+					? 'abandoned'
+					: 'active';
+		return {
+			id: match.id,
+			status,
+			phase: match.phase,
+			round: match.round,
+			round1Category: match.round1Category,
+			round2Category: match.round2Category,
+			phaseStartedAt: match.phaseStartedAt,
+			phaseDeadline: match.phaseDeadline,
+			createdAt: match.createdAt,
+			updatedAt: match.updatedAt,
+			completedAt: match.completedAt,
+			abandonedAt: match.abandonedAt,
+			abandonedReason: match.abandonedReason
+		};
+	}
+
+	private roleRecords(match: MatchState): ParticipantRoleRecord[] {
+		return match.players.map((playerId) => ({
+			playerId,
+			role: match.roles.get(playerId) ?? 'A'
+		}));
 	}
 
 	private phaseDuration(phase: GamePhase): number {
@@ -733,6 +1171,24 @@ export class GameEngine {
 	private matchView(match: MatchState, viewerId: PlayerId): MatchView {
 		const opponentId = this.opponentOf(match, viewerId);
 		const opponent = this.players.get(opponentId);
+		const slot = match.round - 1;
+		const role = match.roles.get(viewerId);
+		const ownSubmission =
+			role === 'B' ? match.labels[slot] : role === 'A' ? match.bets[slot] : null;
+		const submission: SelfSubmissionView = {
+			submitted: ownSubmission !== null,
+			text: ownSubmission?.text ?? null
+		};
+		const currentResult =
+			match.phase === 'round1_reveal'
+				? match.results[0]
+				: match.phase === 'round2_reveal'
+					? match.results[1]
+					: null;
+		const completedRounds: RoundResultView[] = [];
+		for (const result of match.results) {
+			if (result !== null) completedRounds.push(cloneResult(result));
+		}
 		return {
 			id: match.id,
 			phase: match.phase,
@@ -743,7 +1199,8 @@ export class GameEngine {
 			self: {
 				alias: match.aliases.get(viewerId) ?? '',
 				roundRole: match.roles.get(viewerId) ?? 'A',
-				canDraw: this.canDraw(match, viewerId)
+				canDraw: this.canDraw(match, viewerId),
+				submission
 			},
 			opponent: {
 				alias: match.aliases.get(opponentId) ?? '',
@@ -751,6 +1208,8 @@ export class GameEngine {
 				online: opponent?.online ?? false
 			},
 			strokes: this.visibleStrokes(match, viewerId),
+			roundResult: currentResult !== null ? cloneResult(currentResult) : null,
+			completedRounds,
 			abandonedReason: match.abandonedReason
 		};
 	}

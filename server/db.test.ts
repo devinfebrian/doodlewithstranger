@@ -1,0 +1,949 @@
+import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+	parseServerMessage,
+	type PlayerId,
+	type ReconnectToken,
+	type Snapshot
+} from '../src/lib/protocol';
+import { GameEngine, type Effect, type EngineOptions } from './engine';
+import { openGameRepository } from './db';
+import type { GameRepository } from './repository';
+
+const T0 = 1_000_000;
+
+function createTempDatabase() {
+	const dir = mkdtempSync(join(tmpdir(), 'doodle-db-'));
+	const path = join(dir, 'doodle-test.db');
+	const repository = openGameRepository(path);
+	return {
+		path,
+		repository,
+		dispose() {
+			try {
+				repository.close();
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+	};
+}
+
+function createGame(repository: GameRepository, options: Partial<EngineOptions> = {}) {
+	let idCounter = 0;
+	let tokenCounter = 0;
+	const engine = new GameEngine({
+		readyMs: 100,
+		scribbleMs: 200,
+		drawMs: 300,
+		revealMs: 400,
+		reconnectGraceMs: 500,
+		categories: ['animal', 'food'],
+		rng: () => 0,
+		newId: () => `id_${++idCounter}`,
+		newToken: () => `tok_${++tokenCounter}`,
+		repository,
+		...options
+	});
+	const a = engine.connect(undefined, T0);
+	const b = engine.connect(undefined, T0);
+	engine.handle(a.playerId, { type: 'queue_join' }, T0);
+	engine.handle(b.playerId, { type: 'queue_join' }, T0);
+	const snapA = engine.connect(a.token, T0).snapshot;
+	const snapB = engine.connect(b.token, T0).snapshot;
+	const roleAId = snapA.match!.self.roundRole === 'A' ? a.playerId : b.playerId;
+	const roleBId = roleAId === a.playerId ? b.playerId : a.playerId;
+	const aliasA = roleAId === a.playerId ? snapA.match!.self.alias : snapB.match!.self.alias;
+	const aliasB = roleBId === a.playerId ? snapA.match!.self.alias : snapB.match!.self.alias;
+	const tokens = new Map<PlayerId, ReconnectToken>([
+		[a.playerId, a.token],
+		[b.playerId, b.token]
+	]);
+	return {
+		engine,
+		a,
+		b,
+		tokens,
+		roleAId,
+		roleBId,
+		aliasA,
+		aliasB,
+		matchId: snapA.match!.id,
+		snapA,
+		snapB
+	};
+}
+
+function lastSnapshotFor(effects: Effect[], playerId: PlayerId): Snapshot {
+	for (let index = effects.length - 1; index >= 0; index--) {
+		const effect = effects[index]!;
+		if (effect.target === playerId && effect.message.type === 'snapshot') {
+			return effect.message.snapshot;
+		}
+	}
+	throw new Error(`No snapshot effect for ${playerId}`);
+}
+
+function errorCodesFor(effects: Effect[], playerId: PlayerId): string[] {
+	const codes: string[] = [];
+	for (const effect of effects) {
+		if (effect.target === playerId && effect.message.type === 'error') codes.push(effect.message.code);
+	}
+	return codes;
+}
+
+function expectValidEffects(effects: Effect[]): void {
+	for (const effect of effects) {
+		expect(parseServerMessage(JSON.stringify(effect.message)).ok).toBe(true);
+	}
+}
+
+class FlakyRepository implements GameRepository {
+	failOn: keyof GameRepository | null = null;
+
+	constructor(private readonly inner: GameRepository) {}
+
+	private guard(name: keyof GameRepository): void {
+		if (this.failOn === name) {
+			this.failOn = null;
+			throw new Error('injected repository failure');
+		}
+	}
+
+	createMatch(...args: Parameters<GameRepository['createMatch']>): void {
+		this.guard('createMatch');
+		this.inner.createMatch(...args);
+	}
+
+	saveMatch(...args: Parameters<GameRepository['saveMatch']>): void {
+		this.guard('saveMatch');
+		this.inner.saveMatch(...args);
+	}
+
+	saveStroke(...args: Parameters<GameRepository['saveStroke']>): void {
+		this.guard('saveStroke');
+		this.inner.saveStroke(...args);
+	}
+
+	saveLabel(...args: Parameters<GameRepository['saveLabel']>): void {
+		this.guard('saveLabel');
+		this.inner.saveLabel(...args);
+	}
+
+	saveBet(...args: Parameters<GameRepository['saveBet']>): void {
+		this.guard('saveBet');
+		this.inner.saveBet(...args);
+	}
+
+	resolveRound(...args: Parameters<GameRepository['resolveRound']>): void {
+		this.guard('resolveRound');
+		this.inner.resolveRound(...args);
+	}
+
+	close(): void {
+		this.inner.close();
+	}
+}
+
+describe('SQLite persistence integration', () => {
+	it('enforces pragmas and stores token hashes rather than raw tokens', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			// The repository owns the SQLite handle; PRAGMA checks inspect that same connection.
+			const internalDb: unknown = Reflect.get(temp.repository, 'db');
+			if (!(internalDb instanceof Database)) throw new Error('Expected SQLite repository database handle');
+			expect(internalDb.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
+			expect(internalDb.query('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+			expect(internalDb.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
+
+			const db = new Database(temp.path, { readonly: true });
+			try {
+				const rows = db
+					.query('SELECT player_id, token_hash FROM participants WHERE match_id = ? ORDER BY role')
+					.all(game.matchId) as Array<{ player_id: string; token_hash: string }>;
+				expect(rows).toHaveLength(2);
+				expect(rows[0]!.token_hash).toBe(
+					createHash('sha256').update(game.tokens.get(game.roleAId)!).digest('hex')
+				);
+				expect(rows[1]!.token_hash).toBe(
+					createHash('sha256').update(game.tokens.get(game.roleBId)!).digest('hex')
+				);
+				for (const row of rows) {
+					expect(row.token_hash).toMatch(/^[a-f0-9]{64}$/);
+					expect(row.token_hash).not.toBe(game.tokens.get(game.a.playerId));
+					expect(row.token_hash).not.toBe(game.tokens.get(game.b.playerId));
+				}
+			} finally {
+				db.close();
+			}
+
+			expect(() =>
+				temp.repository.saveStroke({
+					matchId: game.matchId,
+					stroke: { id: 'bad' as never, round: 1, kind: 'scribble', points: [] },
+					playerId: 'ghost' as PlayerId,
+					startedAt: T0,
+					updatedAt: T0,
+					endedAt: null
+				})
+			).toThrow();
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('persists both rounds, keeps pre-reveal text private, swaps roles, and preserves old rows on play again', () => {
+		const temp = createTempDatabase();
+		const db = new Database(temp.path, { readonly: true });
+		try {
+			const game = createGame(temp.repository);
+			const { engine, roleAId, roleBId, matchId, tokens } = game;
+			const round1Category = game.snapA.match!.category!;
+
+			const created = db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as Record<
+				string,
+				unknown
+			>;
+			expect(created).toMatchObject({
+				id: matchId,
+				status: 'active',
+				phase: 'matched',
+				round: 1,
+				round1_category: 'animal',
+				round2_category: 'food'
+			});
+
+			const participants = db
+				.query('SELECT * FROM participants WHERE match_id = ? ORDER BY role')
+				.all(matchId) as Array<Record<string, unknown>>;
+			expect(participants).toHaveLength(2);
+			expect(participants[0]).toMatchObject({
+				player_id: roleAId,
+				role: 'A',
+				alias: game.aliasA,
+				joined_at: T0
+			});
+			expect(participants[1]).toMatchObject({
+				player_id: roleBId,
+				role: 'B',
+				alias: game.aliasB,
+				joined_at: T0
+			});
+
+			engine.tick(T0 + 100);
+			expect(
+				engine.handle(roleAId, { type: 'stroke_start', strokeId: 's1' as never, x: 0.123456, y: 0.987654 }, T0 + 110)
+			).toEqual([]);
+			expect(
+				engine.handle(
+					roleAId,
+					{ type: 'stroke_points', strokeId: 's1' as never, points: [{ x: 0.3, y: 0.4 }] },
+					T0 + 150
+				)
+			).toEqual([]);
+			expect(engine.handle(roleAId, { type: 'stroke_end', strokeId: 's1' as never }, T0 + 190)).toEqual(
+				[]
+			);
+			const scribbleStroke = db
+				.query('SELECT * FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(matchId, 's1') as Record<string, unknown>;
+			expect(scribbleStroke).toMatchObject({
+				match_id: matchId,
+				stroke_id: 's1',
+				round: 1,
+				kind: 'scribble',
+				player_id: roleAId,
+				started_at: T0 + 110,
+				updated_at: T0 + 190,
+				ended_at: T0 + 190
+			});
+			expect(JSON.parse(scribbleStroke.points_json as string)).toEqual([
+				{ x: 0.1235, y: 0.9877, t: 10 },
+				{ x: 0.3, y: 0.4, t: 50 }
+			]);
+
+			engine.tick(T0 + 300);
+			expect(
+				db.query('SELECT phase, round, phase_started_at, phase_deadline, updated_at FROM matches WHERE id = ?').get(matchId)
+			).toEqual({
+				phase: 'round1_draw',
+				round: 1,
+				phase_started_at: T0 + 300,
+				phase_deadline: T0 + 600,
+				updated_at: T0 + 300
+			});
+
+			const labelEffects = engine.handle(
+				roleBId,
+				{ type: 'label_submit', label: '  Zebra  ' },
+				T0 + 350
+			);
+			expectValidEffects(labelEffects);
+			expect(
+				db.query('SELECT * FROM round_results WHERE match_id = ? AND round = 1').get(matchId)
+			).toMatchObject({
+				round: 1,
+				category: round1Category,
+				label_player_id: roleBId,
+				label_text: 'Zebra',
+				label_normalized: 'zebra',
+				label_submitted_at: T0 + 350,
+				outcome: null,
+				resolved_at: null
+			});
+
+			const betEffects = engine.handle(
+				roleAId,
+				{ type: 'bet_submit', guess: '  zebra!  ' },
+				T0 + 400
+			);
+			expectValidEffects(betEffects);
+			expect(
+				db.query('SELECT * FROM bets WHERE match_id = ? AND round = 1').get(matchId)
+			).toMatchObject({
+				player_id: roleAId,
+				guess_text: 'zebra!',
+				guess_normalized: 'zebra',
+				outcome: null,
+				submitted_at: T0 + 400,
+				resolved_at: null
+			});
+
+			const preRevealA = engine.connect(tokens.get(roleAId)!, T0 + 450).snapshot;
+			const preRevealB = engine.connect(tokens.get(roleBId)!, T0 + 450).snapshot;
+			expect(JSON.stringify(preRevealA.match)).not.toContain('Zebra');
+			expect(JSON.stringify(preRevealA.match)).not.toContain('"label":');
+			expect(JSON.stringify(preRevealB.match)).not.toContain('zebra!');
+			expect(JSON.stringify(preRevealB.match)).not.toContain('"guess":');
+			expect(preRevealA.match!.roundResult).toBeNull();
+			expect(preRevealB.match!.roundResult).toBeNull();
+			expect(preRevealA.match!.completedRounds).toEqual([]);
+			expect(preRevealA.match!.self.submission).toEqual({ submitted: true, text: 'zebra!' });
+			expect(preRevealB.match!.self.submission).toEqual({ submitted: true, text: 'Zebra' });
+
+			const toReveal1 = engine.tick(T0 + 600);
+			expectValidEffects(toReveal1);
+			const round1Result = {
+				round: 1,
+				category: round1Category,
+				label: 'Zebra',
+				guess: 'zebra!',
+				outcome: 'correct'
+			};
+			const reveal1A = lastSnapshotFor(toReveal1, roleAId);
+			const reveal1B = lastSnapshotFor(toReveal1, roleBId);
+			expect(reveal1A.match!.roundResult).toEqual(round1Result);
+			expect(reveal1B.match!.roundResult).toEqual(round1Result);
+			expect(reveal1A.match!.completedRounds).toEqual([round1Result]);
+			expect(reveal1A.match!.strokes.map((stroke) => stroke.id)).toEqual(['s1']);
+			expect(
+				db.query('SELECT outcome, resolved_at, label_text, label_normalized FROM round_results WHERE match_id = ? AND round = 1').get(matchId)
+			).toEqual({
+				outcome: 'correct',
+				resolved_at: T0 + 600,
+				label_text: 'Zebra',
+				label_normalized: 'zebra'
+			});
+			expect(
+				db.query('SELECT outcome, resolved_at FROM bets WHERE match_id = ? AND round = 1').get(matchId)
+			).toEqual({ outcome: 'correct', resolved_at: T0 + 600 });
+			expect(
+				db.query('SELECT phase, phase_started_at, phase_deadline FROM matches WHERE id = ?').get(matchId)
+			).toEqual({
+				phase: 'round1_reveal',
+				phase_started_at: T0 + 600,
+				phase_deadline: T0 + 1000
+			});
+
+			const revisionAtReveal = engine.connect(tokens.get(roleBId)!, T0 + 650).snapshot.revision;
+			const lateLabel = engine.handle(
+				roleBId,
+				{ type: 'label_submit', label: 'LateLabel' },
+				T0 + 650
+			);
+			const lateBet = engine.handle(
+				roleAId,
+				{ type: 'bet_submit', guess: 'LateGuess' },
+				T0 + 650
+			);
+			expect(errorCodesFor(lateLabel, roleBId)).toEqual(['late_submission']);
+			expect(errorCodesFor(lateBet, roleAId)).toEqual(['late_submission']);
+			expect(engine.connect(tokens.get(roleBId)!, T0 + 650).snapshot.revision).toBe(
+				revisionAtReveal
+			);
+			expect(
+				(db.query('SELECT label_text FROM round_results WHERE match_id = ? AND round = 1').get(matchId) as { label_text: string })
+					.label_text
+			).toBe('Zebra');
+
+			const toRound2 = engine.tick(T0 + 1000);
+			expectValidEffects(toRound2);
+			const round2A = lastSnapshotFor(toRound2, roleAId);
+			const round2B = lastSnapshotFor(toRound2, roleBId);
+			expect(round2A.match!.phase).toBe('round2_scribble');
+			expect(round2A.match!.round).toBe(2);
+			expect(round2A.match!.category).toBe('food');
+			expect(round2A.match!.self.roundRole).toBe('B');
+			expect(round2B.match!.self.roundRole).toBe('A');
+			expect(round2A.match!.self.submission).toEqual({ submitted: false, text: null });
+			expect(round2B.match!.self.submission).toEqual({ submitted: false, text: null });
+			expect(round2A.match!.roundResult).toBeNull();
+			expect(round2A.match!.completedRounds).toEqual([round1Result]);
+			expect(round2A.match!.strokes).toEqual([]);
+			expect(
+				db.query('SELECT phase, round, round2_category FROM matches WHERE id = ?').get(matchId)
+			).toEqual({ phase: 'round2_scribble', round: 2, round2_category: 'food' });
+			expect(
+				db.query('SELECT player_id, role FROM participants WHERE match_id = ? ORDER BY role').all(matchId)
+			).toEqual([
+				{ player_id: roleBId, role: 'A' },
+				{ player_id: roleAId, role: 'B' }
+			]);
+
+			engine.tick(T0 + 1200);
+			expect(
+				errorCodesFor(engine.handle(roleAId, { type: 'label_submit', label: 'Moon' }, T0 + 1250), roleAId)
+			).toEqual([]);
+			expect(
+				errorCodesFor(engine.handle(roleBId, { type: 'bet_submit', guess: 'sun' }, T0 + 1300), roleBId)
+			).toEqual([]);
+			expect(
+				db.query('SELECT round, category, label_player_id, label_text FROM round_results WHERE match_id = ? AND round = 2').get(matchId)
+			).toEqual({
+				round: 2,
+				category: 'food',
+				label_player_id: roleAId,
+				label_text: 'Moon'
+			});
+			expect(
+				db.query('SELECT round, player_id, guess_text, guess_normalized FROM bets WHERE match_id = ? AND round = 2').get(matchId)
+			).toEqual({
+				round: 2,
+				player_id: roleBId,
+				guess_text: 'sun',
+				guess_normalized: 'sun'
+			});
+
+			const toReveal2 = engine.tick(T0 + 1500);
+			expectValidEffects(toReveal2);
+			const round2Result = {
+				round: 2,
+				category: 'food',
+				label: 'Moon',
+				guess: 'sun',
+				outcome: 'incorrect'
+			};
+			const reveal2A = lastSnapshotFor(toReveal2, roleAId);
+			expect(reveal2A.match!.roundResult).toEqual(round2Result);
+			expect(reveal2A.match!.completedRounds).toEqual([round1Result, round2Result]);
+
+			const toComplete = engine.tick(T0 + 1900);
+			expectValidEffects(toComplete);
+			const completeA = lastSnapshotFor(toComplete, roleAId);
+			const completeB = lastSnapshotFor(toComplete, roleBId);
+			expect(completeA.match!.phase).toBe('complete');
+			expect(completeA.match!.roundResult).toBeNull();
+			expect(completeA.match!.completedRounds).toEqual([round1Result, round2Result]);
+			expect(completeA.match!.self.submission).toEqual({ submitted: true, text: 'Moon' });
+			expect(completeB.match!.self.submission).toEqual({ submitted: true, text: 'sun' });
+			expect(
+				db.query('SELECT status, phase, phase_deadline, completed_at, abandoned_reason FROM matches WHERE id = ?').get(matchId)
+			).toEqual({
+				status: 'complete',
+				phase: 'complete',
+				phase_deadline: null,
+				completed_at: T0 + 1900,
+				abandoned_reason: null
+			});
+
+			engine.handle(game.a.playerId, { type: 'queue_join' }, T0 + 2500);
+			const requeueB = engine.handle(game.b.playerId, { type: 'queue_join' }, T0 + 2500);
+			const freshA = lastSnapshotFor(requeueB, game.a.playerId);
+			expect(freshA.match!.id).not.toBe(matchId);
+			expect(freshA.match!.phase).toBe('matched');
+			expect((db.query('SELECT COUNT(*) AS count FROM matches').get() as { count: number }).count).toBe(2);
+			expect(
+				(db.query('SELECT status FROM matches WHERE id = ?').get(matchId) as { status: string }).status
+			).toBe('complete');
+			expect((db.query('SELECT COUNT(*) AS count FROM participants').get() as { count: number }).count).toBe(4);
+			expect((db.query('SELECT COUNT(*) AS count FROM round_results').get() as { count: number }).count).toBe(2);
+			expect((db.query('SELECT COUNT(*) AS count FROM bets').get() as { count: number }).count).toBe(2);
+			expect((db.query('SELECT COUNT(*) AS count FROM strokes').get() as { count: number }).count).toBe(1);
+		} finally {
+			db.close();
+			temp.dispose();
+		}
+	});
+
+	it('resolves correct, incorrect, no_label, and no_bet outcomes with precedence and single result rows', () => {
+		const scenarios: Array<{
+			label?: string;
+			guess?: string;
+			outcome: 'correct' | 'incorrect' | 'no_label' | 'no_bet';
+			labelText: string | null;
+			labelNormalized: string | null;
+			guessText: string | null;
+			guessNormalized: string | null;
+		}> = [
+			{
+				guess: '  cat  ',
+				outcome: 'no_label',
+				labelText: null,
+				labelNormalized: null,
+				guessText: 'cat',
+				guessNormalized: 'cat'
+			},
+			{
+				outcome: 'no_label',
+				labelText: null,
+				labelNormalized: null,
+				guessText: null,
+				guessNormalized: null
+			},
+			{
+				label: '  Cat  ',
+				outcome: 'no_bet',
+				labelText: 'Cat',
+				labelNormalized: 'cat',
+				guessText: null,
+				guessNormalized: null
+			},
+			{
+				label: '  Ice   Cream! ',
+				guess: 'ICE CREAM',
+				outcome: 'correct',
+				labelText: 'Ice   Cream!',
+				labelNormalized: 'ice cream',
+				guessText: 'ICE CREAM',
+				guessNormalized: 'ice cream'
+			},
+			{
+				label: 'cat',
+				guess: 'cats',
+				outcome: 'incorrect',
+				labelText: 'cat',
+				labelNormalized: 'cat',
+				guessText: 'cats',
+				guessNormalized: 'cats'
+			}
+		];
+
+		for (const scenario of scenarios) {
+			const temp = createTempDatabase();
+			try {
+				const game = createGame(temp.repository);
+				game.engine.tick(T0 + 300);
+				if (scenario.label !== undefined) {
+					expect(
+						errorCodesFor(
+							game.engine.handle(
+								game.roleBId,
+								{ type: 'label_submit', label: scenario.label },
+								T0 + 350
+							),
+							game.roleBId
+						)
+					).toEqual([]);
+				}
+				if (scenario.guess !== undefined) {
+					expect(
+						errorCodesFor(
+							game.engine.handle(
+								game.roleAId,
+								{ type: 'bet_submit', guess: scenario.guess },
+								T0 + 400
+							),
+							game.roleAId
+						)
+					).toEqual([]);
+				}
+				const revealEffects = game.engine.tick(T0 + 600);
+				expectValidEffects(revealEffects);
+				const revealA = lastSnapshotFor(revealEffects, game.roleAId);
+				const revealB = lastSnapshotFor(revealEffects, game.roleBId);
+				const expectedResult = {
+					round: 1,
+					category: 'animal',
+					label: scenario.labelText,
+					guess: scenario.guessText,
+					outcome: scenario.outcome
+				};
+				expect(revealA.match!.roundResult).toEqual(expectedResult);
+				expect(revealB.match!.roundResult).toEqual(expectedResult);
+				expect(revealA.match!.completedRounds).toEqual([expectedResult]);
+
+				game.engine.tick(T0 + 650);
+				const db = new Database(temp.path, { readonly: true });
+				try {
+					const results = db
+						.query('SELECT * FROM round_results WHERE match_id = ? AND round = 1')
+						.all(game.matchId) as Array<Record<string, unknown>>;
+					expect(results).toHaveLength(1);
+					expect(results[0]).toMatchObject({
+						category: 'animal',
+						label_player_id: scenario.labelText === null ? null : game.roleBId,
+						label_text: scenario.labelText,
+						label_normalized: scenario.labelNormalized,
+						bet_player_id: game.roleAId,
+						outcome: scenario.outcome,
+						resolved_at: T0 + 600
+					});
+					const bets = db
+						.query('SELECT * FROM bets WHERE match_id = ? AND round = 1')
+						.all(game.matchId) as Array<Record<string, unknown>>;
+					expect(bets).toHaveLength(1);
+					expect(bets[0]).toMatchObject({
+						player_id: game.roleAId,
+						guess_text: scenario.guessText,
+						guess_normalized: scenario.guessNormalized,
+						outcome: scenario.outcome,
+						resolved_at: T0 + 600
+					});
+				} finally {
+					db.close();
+				}
+			} finally {
+				temp.dispose();
+			}
+		}
+	});
+
+	it('restores label, bet, and reveal state on reconnect within grace while the clock runs', () => {
+		const temp = createTempDatabase();
+		const db = new Database(temp.path, { readonly: true });
+		try {
+			const { engine, roleAId, roleBId, matchId, tokens } = createGame(temp.repository);
+			engine.tick(T0 + 300);
+			engine.handle(roleBId, { type: 'label_submit', label: 'Nebula' }, T0 + 350);
+			engine.handle(roleAId, { type: 'bet_submit', guess: 'guitar' }, T0 + 360);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_start', strokeId: 'f1' as never, x: 0.2, y: 0.2 },
+				T0 + 400
+			);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_points', strokeId: 'f1' as never, points: [{ x: 0.3, y: 0.3 }] },
+				T0 + 450
+			);
+			const activeBefore = db
+				.query('SELECT ended_at, points_json FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(matchId, 'f1') as { ended_at: number | null; points_json: string };
+			expect(activeBefore.ended_at).toBeNull();
+			expect(JSON.parse(activeBefore.points_json)).toHaveLength(2);
+
+			const disconnectEffects = engine.disconnect(roleBId, T0 + 500);
+			expectValidEffects(disconnectEffects);
+			const flushed = db
+				.query('SELECT started_at, updated_at, ended_at, points_json FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(matchId, 'f1') as {
+				started_at: number;
+				updated_at: number;
+				ended_at: number | null;
+				points_json: string;
+			};
+			expect(flushed).toMatchObject({
+				started_at: T0 + 400,
+				updated_at: T0 + 500,
+				ended_at: T0 + 500
+			});
+			expect(JSON.parse(flushed.points_json)).toHaveLength(2);
+			expect(engine.nextDeadline()).toBe(T0 + 600);
+
+			const reconnect = engine.connect(tokens.get(roleBId)!, T0 + 700);
+			expectValidEffects(reconnect.effects);
+			const selfSnap = reconnect.snapshot;
+			expect(selfSnap.serverNow).toBe(T0 + 700);
+			expect(selfSnap.match!.phase).toBe('round1_reveal');
+			expect(selfSnap.match!.phaseStartedAt).toBe(T0 + 600);
+			expect(selfSnap.match!.phaseDeadline).toBe(T0 + 1000);
+			expect(selfSnap.match!.self.submission).toEqual({ submitted: true, text: 'Nebula' });
+			expect(selfSnap.match!.roundResult).toEqual({
+				round: 1,
+				category: 'animal',
+				label: 'Nebula',
+				guess: 'guitar',
+				outcome: 'incorrect'
+			});
+			const opponentSnap = lastSnapshotFor(reconnect.effects, roleAId);
+			expect(opponentSnap.match!.self.submission).toEqual({ submitted: true, text: 'guitar' });
+			expect(opponentSnap.match!.roundResult).toEqual(selfSnap.match!.roundResult);
+			expect(engine.nextDeadline()).toBe(T0 + 1000);
+
+			expect(
+				db.query('SELECT phase, round, phase_started_at, phase_deadline FROM matches WHERE id = ?').get(matchId)
+			).toEqual({
+				phase: 'round1_reveal',
+				round: 1,
+				phase_started_at: T0 + 600,
+				phase_deadline: T0 + 1000
+			});
+			expect(
+				db.query('SELECT label_text, outcome, resolved_at FROM round_results WHERE match_id = ? AND round = 1').get(matchId)
+			).toEqual({ label_text: 'Nebula', outcome: 'incorrect', resolved_at: T0 + 600 });
+			expect(
+				db.query('SELECT guess_text, outcome, resolved_at FROM bets WHERE match_id = ? AND round = 1').get(matchId)
+			).toEqual({ guess_text: 'guitar', outcome: 'incorrect', resolved_at: T0 + 600 });
+
+			const toRound2 = engine.tick(T0 + 1000);
+			expectValidEffects(toRound2);
+			const round2 = lastSnapshotFor(toRound2, roleBId);
+			expect(round2.match!.phase).toBe('round2_scribble');
+			expect(round2.match!.self.submission).toEqual({ submitted: false, text: null });
+			expect(round2.match!.roundResult).toBeNull();
+			expect(round2.match!.completedRounds).toHaveLength(1);
+		} finally {
+			db.close();
+			temp.dispose();
+		}
+	});
+
+	it('keeps submitted labels, bets, and strokes in SQLite when a match is abandoned', () => {
+		const temp = createTempDatabase();
+		const db = new Database(temp.path, { readonly: true });
+		try {
+			const { engine, roleAId, roleBId, matchId, tokens } = createGame(temp.repository);
+			const oldMatchId = matchId;
+			engine.tick(T0 + 300);
+			engine.handle(roleBId, { type: 'label_submit', label: '  Rose  ' }, T0 + 350);
+			engine.handle(roleAId, { type: 'bet_submit', guess: ' tulip ' }, T0 + 360);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_start', strokeId: 'f1' as never, x: 0.4, y: 0.4 },
+				T0 + 400
+			);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_points', strokeId: 'f1' as never, points: [{ x: 0.5, y: 0.5 }] },
+				T0 + 420
+			);
+			const disconnectEffects = engine.disconnect(roleBId, T0 + 450);
+			expectValidEffects(disconnectEffects);
+			const abandonedEffects = engine.tick(T0 + 950);
+			expectValidEffects(abandonedEffects);
+			const abandonSnap = lastSnapshotFor(abandonedEffects, roleAId);
+			expect(abandonSnap.match!.phase).toBe('abandoned');
+			expect(abandonSnap.match!.abandonedReason).toBe('disconnect');
+			expect(abandonSnap.match!.phaseDeadline).toBeNull();
+			expect(abandonSnap.match!.roundResult).toBeNull();
+
+			expect(
+				db.query('SELECT status, phase, round, abandoned_at, abandoned_reason, completed_at FROM matches WHERE id = ?').get(oldMatchId)
+			).toEqual({
+				status: 'abandoned',
+				phase: 'abandoned',
+				round: 1,
+				abandoned_at: T0 + 950,
+				abandoned_reason: 'disconnect',
+				completed_at: null
+			});
+			expect(
+				db.query('SELECT label_text, label_normalized, outcome, resolved_at FROM round_results WHERE match_id = ? AND round = 1').get(oldMatchId)
+			).toEqual({
+				label_text: 'Rose',
+				label_normalized: 'rose',
+				outcome: 'incorrect',
+				resolved_at: T0 + 600
+			});
+			expect(
+				db.query('SELECT guess_text, guess_normalized, outcome, resolved_at FROM bets WHERE match_id = ? AND round = 1').get(oldMatchId)
+			).toEqual({
+				guess_text: 'tulip',
+				guess_normalized: 'tulip',
+				outcome: 'incorrect',
+				resolved_at: T0 + 600
+			});
+			const stroke = db
+				.query('SELECT points_json, ended_at FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(oldMatchId, 'f1') as { points_json: string; ended_at: number | null };
+			expect(stroke.ended_at).toBe(T0 + 450);
+			expect(JSON.parse(stroke.points_json)).toHaveLength(2);
+
+			const requeueA = engine.handle(roleAId, { type: 'queue_join' }, T0 + 1500);
+			expectValidEffects(requeueA);
+			engine.connect(tokens.get(roleBId)!, T0 + 1500);
+			const requeueB = engine.handle(roleBId, { type: 'queue_join' }, T0 + 1500);
+			const fresh = lastSnapshotFor(requeueB, roleAId);
+			expect(fresh.match!.id).not.toBe(oldMatchId);
+			expect(
+				(db.query('SELECT COUNT(*) AS count FROM round_results WHERE match_id = ?').get(oldMatchId) as { count: number }).count
+			).toBe(1);
+		} finally {
+			db.close();
+			temp.dispose();
+		}
+	});
+
+	it('abandons during draw before reveal when grace expires and keeps pending submissions and stroke points', () => {
+		const temp = createTempDatabase();
+		const db = new Database(temp.path, { readonly: true });
+		try {
+			const { engine, roleAId, roleBId, matchId } = createGame(temp.repository, {
+				reconnectGraceMs: 100
+			});
+			engine.tick(T0 + 300);
+			expect(
+				errorCodesFor(engine.handle(roleBId, { type: 'label_submit', label: 'PendingLabel' }, T0 + 350), roleBId)
+			).toEqual([]);
+			expect(
+				errorCodesFor(engine.handle(roleAId, { type: 'bet_submit', guess: 'pendingguess' }, T0 + 360), roleAId)
+			).toEqual([]);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_start', strokeId: 'f1' as never, x: 0.25, y: 0.25 },
+				T0 + 400
+			);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_points', strokeId: 'f1' as never, points: [{ x: 0.75, y: 0.75 }] },
+				T0 + 420
+			);
+			expect(errorCodesFor(engine.disconnect(roleBId, T0 + 430), roleBId)).toEqual([]);
+			const abandonedEffects = engine.tick(T0 + 530);
+			expectValidEffects(abandonedEffects);
+			const abandonSnap = lastSnapshotFor(abandonedEffects, roleAId);
+			expect(abandonSnap.match!.phase).toBe('abandoned');
+			expect(abandonSnap.match!.abandonedReason).toBe('disconnect');
+			expect(abandonSnap.match!.roundResult).toBeNull();
+
+			expect(
+				db.query('SELECT status, phase, abandoned_at, abandoned_reason, completed_at FROM matches WHERE id = ?').get(matchId)
+			).toEqual({
+				status: 'abandoned',
+				phase: 'abandoned',
+				abandoned_at: T0 + 530,
+				abandoned_reason: 'disconnect',
+				completed_at: null
+			});
+			expect(
+				db.query('SELECT label_text, label_normalized, outcome, resolved_at FROM round_results WHERE match_id = ? AND round = 1').get(matchId)
+			).toEqual({
+				label_text: 'PendingLabel',
+				label_normalized: 'pendinglabel',
+				outcome: null,
+				resolved_at: null
+			});
+			expect(
+				db.query('SELECT guess_text, guess_normalized, outcome, resolved_at FROM bets WHERE match_id = ? AND round = 1').get(matchId)
+			).toEqual({
+				guess_text: 'pendingguess',
+				guess_normalized: 'pendingguess',
+				outcome: null,
+				resolved_at: null
+			});
+			const stroke = db
+				.query('SELECT started_at, updated_at, ended_at, points_json FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(matchId, 'f1') as {
+				started_at: number;
+				updated_at: number;
+				ended_at: number | null;
+				points_json: string;
+			};
+			expect(stroke).toMatchObject({
+				started_at: T0 + 400,
+				updated_at: T0 + 430,
+				ended_at: T0 + 430
+			});
+			expect(JSON.parse(stroke.points_json)).toEqual([
+				{ x: 0.25, y: 0.25, t: 100 },
+				{ x: 0.75, y: 0.75, t: 120 }
+			]);
+		} finally {
+			db.close();
+			temp.dispose();
+		}
+	});
+
+	it('moves the match to abandoned persistence and surfaces persistence_failed when repository calls fail', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'doodle-db-fail-'));
+		const path = join(dir, 'doodle-test.db');
+		const inner = openGameRepository(path);
+		const flaky = new FlakyRepository(inner);
+		try {
+			const game = createGame(flaky);
+			const { engine, roleAId, roleBId, matchId } = game;
+			engine.tick(T0 + 300);
+			flaky.failOn = 'saveLabel';
+			const failedSubmit = engine.handle(
+				roleBId,
+				{ type: 'label_submit', label: 'LostLabel' },
+				T0 + 350
+			);
+			expectValidEffects(failedSubmit);
+			const snapA = lastSnapshotFor(failedSubmit, roleAId);
+			const snapB = lastSnapshotFor(failedSubmit, roleBId);
+			expect(snapA.match!.phase).toBe('abandoned');
+			expect(snapA.match!.abandonedReason).toBe('persistence');
+			expect(snapA.match!.phaseDeadline).toBeNull();
+			expect(snapB.match!.phase).toBe('abandoned');
+			expect(snapB.match!.abandonedReason).toBe('persistence');
+			expect(snapB.match!.self.submission).toEqual({ submitted: false, text: null });
+			expect(errorCodesFor(failedSubmit, roleAId)).toContain('persistence_failed');
+			expect(errorCodesFor(failedSubmit, roleBId)).toContain('persistence_failed');
+			expect(JSON.stringify(failedSubmit)).not.toContain('LostLabel');
+			expect(engine.nextDeadline()).toBeNull();
+
+			const db = new Database(path, { readonly: true });
+			try {
+				expect(
+					db.query('SELECT status, phase, phase_deadline, abandoned_at, abandoned_reason FROM matches WHERE id = ?').get(matchId)
+				).toEqual({
+					status: 'abandoned',
+					phase: 'abandoned',
+					phase_deadline: null,
+					abandoned_at: T0 + 350,
+					abandoned_reason: 'persistence'
+				});
+				expect(
+					(db.query('SELECT COUNT(*) AS count FROM round_results WHERE match_id = ?').get(matchId) as { count: number }).count
+				).toBe(0);
+			} finally {
+				db.close();
+			}
+
+			engine.connect(game.a.token, T0 + 1000);
+			engine.connect(game.b.token, T0 + 1000);
+			const requeueA = engine.handle(game.a.playerId, { type: 'queue_join' }, T0 + 1000);
+			expectValidEffects(requeueA);
+			const requeueB = engine.handle(game.b.playerId, { type: 'queue_join' }, T0 + 1000);
+			expectValidEffects(requeueB);
+			const secondMatchId = lastSnapshotFor(requeueB, game.a.playerId).match!.id;
+			expect(secondMatchId).not.toBe(matchId);
+
+			engine.tick(T0 + 1300);
+			engine.handle(game.roleBId, { type: 'label_submit', label: 'Moon' }, T0 + 1350);
+			engine.handle(game.roleAId, { type: 'bet_submit', guess: 'moon' }, T0 + 1360);
+			flaky.failOn = 'resolveRound';
+			const failedReveal = engine.tick(T0 + 1600);
+			expectValidEffects(failedReveal);
+			const failedSnap = lastSnapshotFor(failedReveal, game.roleAId);
+			expect(failedSnap.match!.phase).toBe('abandoned');
+			expect(failedSnap.match!.abandonedReason).toBe('persistence');
+			expect(failedSnap.match!.roundResult).toBeNull();
+			expect(errorCodesFor(failedReveal, game.a.playerId)).toContain('persistence_failed');
+			expect(errorCodesFor(failedReveal, game.b.playerId)).toContain('persistence_failed');
+
+			const db2 = new Database(path, { readonly: true });
+			try {
+				expect(
+					db2.query('SELECT status, phase, abandoned_at, abandoned_reason FROM matches WHERE id = ?').get(secondMatchId)
+				).toEqual({
+					status: 'abandoned',
+					phase: 'abandoned',
+					abandoned_at: T0 + 1600,
+					abandoned_reason: 'persistence'
+				});
+			} finally {
+				db2.close();
+			}
+		} finally {
+			flaky.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
