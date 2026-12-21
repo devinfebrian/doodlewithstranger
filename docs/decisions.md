@@ -28,7 +28,7 @@ Confirmed with the user before implementation:
 
 - Missing label at the draw deadline resolves the round as `no_label`, takes precedence over a missing or placed bet, shows "No label" at reveal, and has no retry.
 - A missing bet is allowed and resolves as `no_bet` when a label was submitted, showing "No bet" at reveal.
-- Labels and guesses are one submission during draw, immutable afterward, and must be 1 to 40 characters after trimming.
+- Labels and guesses are one submission during draw, immutable afterward, and must be 1 to 40 characters after trimming and normalize to a non-empty answer; punctuation-only submissions are rejected.
 - Labels and guesses are compared with one shared exact-match normalization: Unicode NFKC, trim, lowercase, collapse internal whitespace to one space, and strip leading/trailing Unicode punctuation. Plurals and internal punctuation remain distinct. Examples: `" Cat "` matches `"cat"`; `"ice   cream"` matches `"ICE CREAM"`; `"cats"` does not match `"cat"`; `"ice-cream"` does not match `"ice cream"`. No fuzzy matching, stemming, or synonyms.
 - No numeric score is shown. Reveal shows per-round outcome, and complete shows both round summaries.
 - Categories stay at the existing six: animal, food, vehicle, object, place, nature.
@@ -39,6 +39,7 @@ Confirmed with the user before implementation:
 - SQLite lives in one data-access module, `server/db.ts`, using `bun:sqlite`. Default path is `data/doodle.db`; `DOODLE_DB_PATH` overrides it for tests and verification. WAL, foreign keys, and a 5000 ms busy timeout are enabled on open.
 - Tables: `matches`, `participants`, `strokes`, `round_results`, `bets`. Strokes store normalized points and server timestamps. Labels are stored on pending/resolved `round_results` rows; Scribbler guesses and outcomes live in `bets`. Participants store aliases, current roles, and SHA-256 token hashes, never raw tokens.
 - `server/engine.ts` depends on the `GameRepository` port in `server/repository.ts`, not on `bun:sqlite` or SQL. Persistence is transactional at match creation, stroke updates/end/flush, label and bet submission, reveal resolution, role swap/phase transitions, completion, and abandonment. Accepted active-stroke points are persisted before an interrupted stroke is cleared.
+- Pure submission validation and outcome resolution live in `server/submissions.ts`; the per-viewer snapshot projection (including scribble privacy) lives in `server/views.ts`. `server/engine.ts` owns the phase state machine and persistence orchestration.
 - Persistence failure is surfaced as a `persistence_failed` error and moves the match to terminal `abandoned` with reason `persistence` instead of leaving an active match in memory.
 - Increment 3 adds `clips`, sharing, and boot-sweep/restart recovery. Increment 2 deliberately has no recovery path after a server restart; the schema keeps stable match IDs and statuses ready for it.
 

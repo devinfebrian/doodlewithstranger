@@ -1,26 +1,19 @@
 import { createHash } from 'node:crypto';
-import { answersMatch, normalizeAnswer } from '../src/lib/normalize';
 import {
 	MAX_BATCH_POINTS,
-	MAX_BET_LENGTH,
-	MAX_LABEL_LENGTH,
 	MAX_POINTS_PER_ROUND,
 	MAX_POINTS_PER_STROKE,
 	MAX_STROKES_PER_ROUND,
-	MAX_SUBMISSION_RAW_LENGTH,
 	drawKindForPhase,
 	type ClientMessage,
 	type DrawKind,
 	type GamePhase,
 	type MatchId,
-	type MatchView,
 	type PlayerId,
 	type ReconnectToken,
 	type RoundNumber,
-	type RoundOutcome,
 	type RoundResultView,
 	type RoundRole,
-	type SelfSubmissionView,
 	type ServerErrorCode,
 	type ServerMessage,
 	type Snapshot,
@@ -39,6 +32,14 @@ import type {
 	PersistedRoundResolution,
 	PersistedStroke
 } from './repository';
+import {
+	resolveOutcome,
+	toRoundResultView,
+	validateSubmission,
+	type SubmissionKind,
+	type SubmissionState
+} from './submissions';
+import { buildMatchView, clonePoint, cloneStroke, opponentOf, roundStrokes } from './views';
 
 export interface EngineOptions {
 	readyMs?: number;
@@ -133,13 +134,6 @@ interface PlayerState {
 	offlineUntil: number | null;
 }
 
-interface SubmissionState {
-	playerId: PlayerId;
-	text: string;
-	normalized: string;
-	submittedAt: number;
-}
-
 interface StrokeMeta {
 	playerId: PlayerId;
 	startedAt: number;
@@ -191,16 +185,6 @@ function hashToken(token: string): string {
 	return createHash('sha256').update(token).digest('hex');
 }
 
-function cloneResult(result: RoundResultView): RoundResultView {
-	return {
-		round: result.round,
-		category: result.category,
-		label: result.label,
-		guess: result.guess,
-		outcome: result.outcome
-	};
-}
-
 function randomIndex(rng: () => number, length: number): number {
 	const value = rng();
 	if (!Number.isFinite(value) || value <= 0) return 0;
@@ -214,19 +198,6 @@ function pick<T>(items: readonly T[], rng: () => number): T {
 
 function roundCoordinate(value: number): number {
 	return Math.round(value * 10000) / 10000;
-}
-
-function clonePoint(point: StrokePoint): StrokePoint {
-	return { x: point.x, y: point.y, t: point.t };
-}
-
-function cloneStroke(stroke: StrokeView): StrokeView {
-	return {
-		id: stroke.id,
-		round: stroke.round,
-		kind: stroke.kind,
-		points: stroke.points.map(clonePoint)
-	};
 }
 
 function roundPointCount(strokes: readonly StrokeView[]): number {
@@ -285,7 +256,7 @@ export class GameEngine {
 
 				const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
 				if (match && !isTerminalPhase(match.phase)) {
-					const opponentId = this.opponentOf(match, player.id);
+					const opponentId = opponentOf(match.players, player.id);
 					this.pushSnapshot(opponentId, now, effects);
 				}
 				return {
@@ -478,7 +449,7 @@ export class GameEngine {
 			return;
 		}
 
-		const strokes = this.roundStrokes(match);
+		const strokes = roundStrokes(match);
 		if (strokes.some((stroke) => stroke.id === strokeId)) {
 			this.pushError(player.id, 'bad_message', 'Stroke id already used', effects);
 			return;
@@ -565,7 +536,7 @@ export class GameEngine {
 			return;
 		}
 
-		const strokes = this.roundStrokes(match);
+		const strokes = roundStrokes(match);
 		if (
 			rawPoints.length > MAX_BATCH_POINTS ||
 			active.points.length + rawPoints.length > MAX_POINTS_PER_STROKE ||
@@ -665,7 +636,7 @@ export class GameEngine {
 
 	private handleSubmission(
 		player: PlayerState,
-		kind: 'label' | 'bet',
+		kind: SubmissionKind,
 		rawText: string,
 		now: number,
 		effects: Effect[]
@@ -698,16 +669,15 @@ export class GameEngine {
 			this.pushError(player.id, 'duplicate_submission', 'Already submitted', effects);
 			return;
 		}
-		const maxLength = kind === 'label' ? MAX_LABEL_LENGTH : MAX_BET_LENGTH;
-		const text = rawText.trim();
-		if (rawText.length > MAX_SUBMISSION_RAW_LENGTH || text.length < 1 || text.length > maxLength) {
+		const validated = validateSubmission(kind, rawText);
+		if (validated === null) {
 			this.pushError(player.id, 'invalid_submission', 'Invalid submission', effects);
 			return;
 		}
 		const submission: SubmissionState = {
 			playerId: player.id,
-			text,
-			normalized: normalizeAnswer(text),
+			text: validated.text,
+			normalized: validated.normalized,
 			submittedAt: now
 		};
 		const ok =
@@ -970,22 +940,9 @@ export class GameEngine {
 		const slot = (round - 1) as 0 | 1;
 		const label = match.labels[slot];
 		const bet = match.bets[slot];
-		const outcome: RoundOutcome =
-			label === null
-				? 'no_label'
-				: bet === null
-					? 'no_bet'
-					: answersMatch(label.text, bet.text)
-						? 'correct'
-						: 'incorrect';
+		const outcome = resolveOutcome(label, bet);
 		const category = round === 1 ? match.round1Category : match.round2Category;
-		const result: RoundResultView = {
-			round,
-			category,
-			label: label?.text ?? null,
-			guess: bet?.text ?? null,
-			outcome
-		};
+		const result = toRoundResultView(round, category, label, bet, outcome);
 		const betPlayerId =
 			bet?.playerId ??
 			match.players.find((playerId) => match.roles.get(playerId) === 'A') ??
@@ -1145,16 +1102,17 @@ export class GameEngine {
 		return false;
 	}
 
-	private roundStrokes(match: MatchState): StrokeView[] {
-		return match.round === 1 ? match.round1Strokes : match.round2Strokes;
-	}
-
-	private opponentOf(match: MatchState, playerId: PlayerId): PlayerId {
-		return match.players[0] === playerId ? match.players[1] : match.players[0];
-	}
-
 	private snapshotFor(player: PlayerState, now: number): Snapshot {
 		const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
+		const matchView =
+			match !== undefined
+				? buildMatchView(
+						match,
+						player.id,
+						this.canDraw(match, player.id),
+						this.players.get(opponentOf(match.players, player.id))?.online ?? false
+					)
+				: null;
 		return {
 			serverNow: now,
 			revision: this.revision,
@@ -1164,61 +1122,8 @@ export class GameEngine {
 				queued: player.queued,
 				queueSize: player.queued ? this.queue.length : null
 			},
-			match: match ? this.matchView(match, player.id) : null
+			match: matchView
 		};
-	}
-
-	private matchView(match: MatchState, viewerId: PlayerId): MatchView {
-		const opponentId = this.opponentOf(match, viewerId);
-		const opponent = this.players.get(opponentId);
-		const slot = match.round - 1;
-		const role = match.roles.get(viewerId);
-		const ownSubmission =
-			role === 'B' ? match.labels[slot] : role === 'A' ? match.bets[slot] : null;
-		const submission: SelfSubmissionView = {
-			submitted: ownSubmission !== null,
-			text: ownSubmission?.text ?? null
-		};
-		const currentResult =
-			match.phase === 'round1_reveal'
-				? match.results[0]
-				: match.phase === 'round2_reveal'
-					? match.results[1]
-					: null;
-		const completedRounds: RoundResultView[] = [];
-		for (const result of match.results) {
-			if (result !== null) completedRounds.push(cloneResult(result));
-		}
-		return {
-			id: match.id,
-			phase: match.phase,
-			round: match.round,
-			category: match.category,
-			phaseStartedAt: match.phaseStartedAt,
-			phaseDeadline: match.phaseDeadline,
-			self: {
-				alias: match.aliases.get(viewerId) ?? '',
-				roundRole: match.roles.get(viewerId) ?? 'A',
-				canDraw: this.canDraw(match, viewerId),
-				submission
-			},
-			opponent: {
-				alias: match.aliases.get(opponentId) ?? '',
-				roundRole: match.roles.get(opponentId) ?? 'B',
-				online: opponent?.online ?? false
-			},
-			strokes: this.visibleStrokes(match, viewerId),
-			roundResult: currentResult !== null ? cloneResult(currentResult) : null,
-			completedRounds,
-			abandonedReason: match.abandonedReason
-		};
-	}
-
-	private visibleStrokes(match: MatchState, viewerId: PlayerId): StrokeView[] {
-		const strokes = this.roundStrokes(match);
-		const kind = drawKindForPhase(match.phase);
-		if (kind === 'scribble' && match.roles.get(viewerId) !== 'A') return [];
-		return strokes.map(cloneStroke);
 	}
 
 	private pushSnapshot(playerId: PlayerId, now: number, effects: Effect[]): void {
@@ -1245,7 +1150,7 @@ export class GameEngine {
 		effects: Effect[]
 	): void {
 		effects.push({
-			target: this.opponentOf(match, actorId),
+			target: opponentOf(match.players, actorId),
 			message: { type: 'stroke', event }
 		});
 	}

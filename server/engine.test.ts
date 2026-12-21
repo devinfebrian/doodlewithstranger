@@ -1296,6 +1296,31 @@ describe('GameEngine submissions', () => {
 		);
 	});
 
+	it('rejects submissions whose normalized text is empty', () => {
+		const { engine, tokens, roleAId, roleBId } = setupPair({ categories: ['animal', 'food'] });
+		engine.tick(T0 + 18000);
+		const revisionAtDraw = engine.connect(tokens.get(roleBId)!, T0 + 18001).snapshot.revision;
+
+		const punctuationLabel = engine.handle(
+			roleBId,
+			{ type: 'label_submit', label: '  !!!  ' },
+			T0 + 18010
+		);
+		const punctuationBet = engine.handle(
+			roleAId,
+			{ type: 'bet_submit', guess: '...' },
+			T0 + 18010
+		);
+		expectValidMessages(punctuationLabel);
+		expectValidMessages(punctuationBet);
+		expect(errorCodesFor(punctuationLabel, roleBId)).toEqual(['invalid_submission']);
+		expect(errorCodesFor(punctuationBet, roleAId)).toEqual(['invalid_submission']);
+		const rejectedJson = JSON.stringify([...punctuationLabel, ...punctuationBet]);
+		expect(rejectedJson).not.toContain('!!!');
+		expect(rejectedJson).not.toContain('...');
+		expect(engine.connect(tokens.get(roleBId)!, T0 + 18020).snapshot.revision).toBe(revisionAtDraw);
+	});
+
 	it('keeps pre-reveal submissions private and reveals both texts on resolution', () => {
 		const { engine, tokens, roleAId, roleBId, snapA } = setupPair({ categories: ['animal', 'food'] });
 		const category = snapA.match!.category!;
