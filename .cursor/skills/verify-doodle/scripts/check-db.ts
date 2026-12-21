@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { readFileSync } from 'node:fs';
+import { parseClipPayload } from '../../../../src/lib/clip';
 import { normalizeAnswer } from '../../../../src/lib/normalize';
 
 type Role = 'Scribbler' | 'Finisher';
@@ -23,6 +24,7 @@ interface RoundEvidence {
 export interface BrowserState {
 	match1: {
 		id: string;
+		clipId: string;
 		contexts: { a: ContextEvidence; b: ContextEvidence };
 		round1: RoundEvidence;
 		round2: RoundEvidence;
@@ -97,6 +99,13 @@ interface BetRow {
 	outcome: Outcome | null;
 	submitted_at: number | null;
 	resolved_at: number | null;
+}
+
+interface ClipRow {
+	id: string;
+	match_id: string;
+	payload_json: string;
+	created_at: number;
 }
 
 function fail(message: string): never {
@@ -394,9 +403,88 @@ export function checkDatabaseEvidence(dbPath: string, statePath: string): string
 				);
 			}
 		}
+		const clipRows = db
+			.query('SELECT * FROM clips WHERE match_id = ?')
+			.all(state.match1.id) as ClipRow[];
+		check(clipRows.length === 1, `first match has ${clipRows.length} clips, expected 1`);
+		const clipRow = clipRows[0]!;
+		check(clipRow.id === state.match1.clipId, 'first match clip id does not match browser state');
+		check(clipRow.match_id === state.match1.id, 'first match clip match_id mismatch');
+		check(
+			clipRow.created_at === match1.completed_at,
+			'first match clip created_at does not match completed_at'
+		);
+		const clip = parseClipPayload(clipRow.payload_json);
+		check(clip !== null, 'first match clip payload is invalid');
+		check(clip.version === 1, `first match clip version is ${clip.version}, expected 1`);
+		check(clip.rounds.length === 2, `first match clip has ${clip.rounds.length} rounds, expected 2`);
+		for (const round of [1, 2] as const) {
+			const clipRound = clip.rounds[round - 1]!;
+			const evidence = roundEvidence1[round - 1]!;
+			const scribbler = participantForRole('Scribbler', round);
+			const finisher = participantForRole('Finisher', round);
+			check(clipRound.round === round, `first match clip round ${round} mismatch`);
+			check(
+				clipRound.scribblerAlias === scribbler.alias,
+				`first match clip round ${round} scribbler alias mismatch`
+			);
+			check(
+				clipRound.finisherAlias === finisher.alias,
+				`first match clip round ${round} finisher alias mismatch`
+			);
+			check(
+				clipRound.durations.scribbleMs > 0 && clipRound.durations.drawMs > 0,
+				`first match clip round ${round} durations are invalid`
+			);
+			check(clipRound.result.round === round, `first match clip round ${round} result round mismatch`);
+			check(
+				clipRound.result.category.toLowerCase() === evidence.category,
+				`first match clip round ${round} category mismatch`
+			);
+			check(
+				clipRound.result.label === evidence.label,
+				`first match clip round ${round} label mismatch`
+			);
+			check(
+				clipRound.result.guess === evidence.guess,
+				`first match clip round ${round} guess mismatch`
+			);
+			check(
+				clipRound.result.outcome === evidence.outcome,
+				`first match clip round ${round} outcome mismatch`
+			);
+			const roundStrokes = strokes1.filter((row) => row.round === round);
+			const expectedCounts = state.match1.expectedStrokes[`round${round}`];
+			check(
+				clipRound.strokes.length === roundStrokes.length,
+				`first match clip round ${round} stroke count mismatch`
+			);
+			check(
+				clipRound.strokes.filter((stroke) => stroke.kind === 'scribble').length ===
+					expectedCounts.scribble,
+				`first match clip round ${round} scribble stroke count mismatch`
+			);
+			check(
+				clipRound.strokes.filter((stroke) => stroke.kind === 'finish').length ===
+					expectedCounts.finish,
+				`first match clip round ${round} finish stroke count mismatch`
+			);
+		}
+		for (const secret of [
+			state.match1.id,
+			...participants1.map((participant) => participant.player_id),
+			...participants1.map((participant) => participant.token_hash),
+			...Object.values(state.match1.contexts).map((context) => context.token)
+		]) {
+			check(
+				!clipRow.payload_json.includes(secret),
+				'first match clip payload leaks a private identifier'
+			);
+		}
 		notes.push(
 			`first match complete: 2 participants, ${strokes1.length} strokes, 2 round_results, 2 bets`
 		);
+		notes.push(`first match clip ${clipRow.id} verified for both rounds with no private identifiers`);
 
 		// Second match: created by Play again, preserved alongside the first match.
 		const matches = db.query('SELECT id, status, phase FROM matches ORDER BY created_at').all() as Array<{

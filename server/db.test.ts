@@ -4,28 +4,43 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { CLIP_VERSION, parseClipPayload, type ClipPayload } from '../src/lib/clip';
 import {
 	parseServerMessage,
+	type ClipId,
 	type PlayerId,
 	type ReconnectToken,
 	type Snapshot
 } from '../src/lib/protocol';
 import { GameEngine, type Effect, type EngineOptions } from './engine';
-import { openGameRepository } from './db';
-import type { GameRepository } from './repository';
+import { openGameRepository, readClip } from './db';
+import type { GameRepository, PersistedMatchState } from './repository';
 
 const T0 = 1_000_000;
 
 function createTempDatabase() {
 	const dir = mkdtempSync(join(tmpdir(), 'doodle-db-'));
 	const path = join(dir, 'doodle-test.db');
-	const repository = openGameRepository(path);
+	let repository = openGameRepository(path);
 	return {
 		path,
-		repository,
+		get repository() {
+			return repository;
+		},
+		reopen() {
+			try {
+				repository.close();
+			} catch {
+				// Already closed by a test.
+			}
+			repository = openGameRepository(path);
+			return repository;
+		},
 		dispose() {
 			try {
 				repository.close();
+			} catch {
+				// Already closed by a test.
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
 			}
@@ -33,9 +48,19 @@ function createTempDatabase() {
 	};
 }
 
+function withReadonlyDatabase<T>(path: string, operation: (db: Database) => T): T {
+	const db = new Database(path, { readonly: true });
+	try {
+		return operation(db);
+	} finally {
+		db.close();
+	}
+}
+
 function createGame(repository: GameRepository, options: Partial<EngineOptions> = {}) {
 	let idCounter = 0;
 	let tokenCounter = 0;
+	let clipCounter = 0;
 	const engine = new GameEngine({
 		readyMs: 100,
 		scribbleMs: 200,
@@ -46,6 +71,7 @@ function createGame(repository: GameRepository, options: Partial<EngineOptions> 
 		rng: () => 0,
 		newId: () => `id_${++idCounter}`,
 		newToken: () => `tok_${++tokenCounter}`,
+		newClipId: () => `clip_${++clipCounter}`,
 		repository,
 		...options
 	});
@@ -78,6 +104,29 @@ function createGame(repository: GameRepository, options: Partial<EngineOptions> 
 	};
 }
 
+function createRestartedEngine(
+	repository: GameRepository,
+	options: Partial<EngineOptions> = {}
+): GameEngine {
+	let idCounter = 0;
+	let tokenCounter = 0;
+	let clipCounter = 0;
+	return new GameEngine({
+		readyMs: 100,
+		scribbleMs: 200,
+		drawMs: 300,
+		revealMs: 400,
+		reconnectGraceMs: 500,
+		categories: ['animal', 'food'],
+		rng: () => 0,
+		newId: () => `restart_id_${++idCounter}`,
+		newToken: () => `restart_tok_${++tokenCounter}`,
+		newClipId: () => `restart_clip_${++clipCounter}`,
+		repository,
+		...options
+	});
+}
+
 function lastSnapshotFor(effects: Effect[], playerId: PlayerId): Snapshot {
 	for (let index = effects.length - 1; index >= 0; index--) {
 		const effect = effects[index]!;
@@ -86,6 +135,49 @@ function lastSnapshotFor(effects: Effect[], playerId: PlayerId): Snapshot {
 		}
 	}
 	throw new Error(`No snapshot effect for ${playerId}`);
+}
+
+function sampleClipPayload(): ClipPayload {
+	return {
+		version: CLIP_VERSION,
+		rounds: [
+			{
+				round: 1,
+				scribblerAlias: 'Otter',
+				finisherAlias: 'Panda',
+				durations: { scribbleMs: 200, drawMs: 300 },
+				strokes: [
+					{
+						id: 's1' as never,
+						round: 1,
+						kind: 'scribble',
+						points: [{ x: 0.25, y: 0.5, t: 100 }]
+					}
+				],
+				result: {
+					round: 1,
+					category: 'animal',
+					label: 'Cat',
+					guess: 'cat',
+					outcome: 'correct'
+				}
+			},
+			{
+				round: 2,
+				scribblerAlias: 'Panda',
+				finisherAlias: 'Otter',
+				durations: { scribbleMs: 200, drawMs: 300 },
+				strokes: [],
+				result: {
+					round: 2,
+					category: 'food',
+					label: null,
+					guess: 'pizza',
+					outcome: 'no_label'
+				}
+			}
+		]
+	};
 }
 
 function errorCodesFor(effects: Effect[], playerId: PlayerId): string[] {
@@ -137,6 +229,16 @@ class FlakyRepository implements GameRepository {
 	saveBet(...args: Parameters<GameRepository['saveBet']>): void {
 		this.guard('saveBet');
 		this.inner.saveBet(...args);
+	}
+
+	loadActiveMatchStates(): PersistedMatchState[] {
+		this.guard('loadActiveMatchStates');
+		return this.inner.loadActiveMatchStates();
+	}
+
+	findLatestMatchStateByTokenHash(tokenHash: string): PersistedMatchState | null {
+		this.guard('findLatestMatchStateByTokenHash');
+		return this.inner.findLatestMatchStateByTokenHash(tokenHash);
 	}
 
 	resolveRound(...args: Parameters<GameRepository['resolveRound']>): void {
@@ -944,6 +1046,532 @@ describe('SQLite persistence integration', () => {
 		} finally {
 			flaky.close();
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('creates one immutable clip at completion with both rounds and no private identifiers', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const { engine, roleAId, roleBId, matchId, tokens, aliasA, aliasB, snapA } = game;
+
+			engine.tick(T0 + 100);
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 'r1s' as never, x: 0.2, y: 0.2 },
+				T0 + 110
+			);
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_points', strokeId: 'r1s' as never, points: [{ x: 0.3, y: 0.4 }] },
+				T0 + 130
+			);
+			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'r1s' as never }, T0 + 150);
+			engine.tick(T0 + 300);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_start', strokeId: 'r1f' as never, x: 0.5, y: 0.5 },
+				T0 + 350
+			);
+			engine.handle(roleBId, { type: 'stroke_end', strokeId: 'r1f' as never }, T0 + 380);
+			engine.handle(roleBId, { type: 'label_submit', label: 'Cat' }, T0 + 400);
+			engine.handle(roleAId, { type: 'bet_submit', guess: 'cat' }, T0 + 420);
+			engine.tick(T0 + 600);
+			engine.tick(T0 + 1000);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_start', strokeId: 'r2s' as never, x: 0.6, y: 0.6 },
+				T0 + 1100
+			);
+			engine.handle(roleBId, { type: 'stroke_end', strokeId: 'r2s' as never }, T0 + 1150);
+			engine.tick(T0 + 1200);
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 'r2f' as never, x: 0.7, y: 0.7 },
+				T0 + 1250
+			);
+			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'r2f' as never }, T0 + 1280);
+			engine.handle(roleAId, { type: 'label_submit', label: 'Moon' }, T0 + 1300);
+			engine.handle(roleBId, { type: 'bet_submit', guess: 'sun' }, T0 + 1320);
+			engine.tick(T0 + 1500);
+
+			const toComplete = engine.tick(T0 + 1900);
+			expectValidEffects(toComplete);
+			const completeA = lastSnapshotFor(toComplete, roleAId);
+			const completeB = lastSnapshotFor(toComplete, roleBId);
+			expect(completeA.match!.phase).toBe('complete');
+			expect(completeA.match!.clip).toEqual({ id: 'clip_1' });
+			expect(completeB.match!.clip).toEqual(completeA.match!.clip);
+
+			const db = new Database(temp.path, { readonly: true });
+			try {
+				const clipRows = db
+					.query('SELECT * FROM clips WHERE match_id = ?')
+					.all(matchId) as Array<{
+					id: string;
+					match_id: string;
+					payload_json: string;
+					created_at: number;
+				}>;
+				expect(clipRows).toHaveLength(1);
+				const row = clipRows[0]!;
+				expect(row).toMatchObject({
+					id: 'clip_1',
+					match_id: matchId,
+					created_at: T0 + 1900
+				});
+				expect(
+					db.query('SELECT completed_at FROM matches WHERE id = ?').get(matchId)
+				).toEqual({ completed_at: T0 + 1900 });
+
+				const payload = parseClipPayload(row.payload_json);
+				expect(payload).not.toBeNull();
+				expect(payload!.version).toBe(CLIP_VERSION);
+				expect(payload!.rounds[0]).toMatchObject({
+					round: 1,
+					scribblerAlias: aliasA,
+					finisherAlias: aliasB,
+					durations: { scribbleMs: 200, drawMs: 300 },
+					result: {
+						round: 1,
+						category: snapA.match!.category,
+						label: 'Cat',
+						guess: 'cat',
+						outcome: 'correct'
+					}
+				});
+				expect(payload!.rounds[0]!.strokes.map((stroke) => stroke.id)).toEqual(['r1s', 'r1f']);
+				expect(payload!.rounds[1]).toMatchObject({
+					round: 2,
+					scribblerAlias: aliasB,
+					finisherAlias: aliasA,
+					durations: { scribbleMs: 200, drawMs: 300 },
+					result: {
+						round: 2,
+						category: 'food',
+						label: 'Moon',
+						guess: 'sun',
+						outcome: 'incorrect'
+					}
+				});
+				expect(payload!.rounds[1]!.strokes.map((stroke) => stroke.id)).toEqual(['r2s', 'r2f']);
+
+				for (const secret of [
+					matchId,
+					roleAId,
+					roleBId,
+					tokens.get(roleAId)!,
+					tokens.get(roleBId)!
+				]) {
+					expect(row.payload_json).not.toContain(secret);
+				}
+			} finally {
+				db.close();
+			}
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('abandons without a clip when clip persistence fails at completion', () => {
+		const temp = createTempDatabase();
+		const flaky = new FlakyRepository(temp.repository);
+		try {
+			const game = createGame(flaky);
+			const { engine, roleAId, roleBId, matchId } = game;
+			engine.tick(T0 + 1500);
+			flaky.failOn = 'saveMatch';
+			const toComplete = engine.tick(T0 + 1900);
+			expectValidEffects(toComplete);
+			const completeA = lastSnapshotFor(toComplete, roleAId);
+			const completeB = lastSnapshotFor(toComplete, roleBId);
+			expect(completeA.match!.phase).toBe('abandoned');
+			expect(completeA.match!.abandonedReason).toBe('persistence');
+			expect(completeA.match!.clip).toBeNull();
+			expect(completeB.match!.phase).toBe('abandoned');
+			expect(completeB.match!.clip).toBeNull();
+			expect(errorCodesFor(toComplete, roleAId)).toContain('persistence_failed');
+			expect(errorCodesFor(toComplete, roleBId)).toContain('persistence_failed');
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query(
+							'SELECT status, phase, completed_at, abandoned_at, abandoned_reason FROM matches WHERE id = ?'
+						)
+						.get(matchId)
+				).toEqual({
+					status: 'abandoned',
+					phase: 'abandoned',
+					completed_at: null,
+					abandoned_at: T0 + 1900,
+					abandoned_reason: 'persistence'
+				});
+				const clipCount = db.query('SELECT COUNT(*) AS count FROM clips').get() as {
+					count: number;
+				};
+				expect(clipCount.count).toBe(0);
+			});
+		} finally {
+			flaky.close();
+			temp.dispose();
+		}
+	});
+
+	it('resumes a live match across restart, closes open strokes, and completes with a clip', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const { engine, roleAId, roleBId, matchId, tokens, aliasA, aliasB } = game;
+			engine.tick(T0 + 100);
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 's1' as never, x: 0.1, y: 0.2 },
+				T0 + 110
+			);
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_points', strokeId: 's1' as never, points: [{ x: 0.2, y: 0.3 }] },
+				T0 + 130
+			);
+			engine.handle(roleAId, { type: 'stroke_end', strokeId: 's1' as never }, T0 + 150);
+			engine.tick(T0 + 300);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_start', strokeId: 'f1' as never, x: 0.4, y: 0.5 },
+				T0 + 350
+			);
+			engine.handle(
+				roleBId,
+				{ type: 'stroke_points', strokeId: 'f1' as never, points: [{ x: 0.6, y: 0.7 }] },
+				T0 + 380
+			);
+			engine.handle(roleBId, { type: 'label_submit', label: 'Cat' }, T0 + 390);
+			engine.handle(roleAId, { type: 'bet_submit', guess: 'cat' }, T0 + 400);
+
+			const restartedRepo = temp.reopen();
+			const restarted = createRestartedEngine(restartedRepo);
+			restarted.recover(T0 + 450);
+			expect(restarted.nextDeadline()).toBe(T0 + 600);
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query(
+							'SELECT ended_at, updated_at FROM strokes WHERE match_id = ? AND stroke_id = ?'
+						)
+						.get(matchId, 'f1')
+				).toEqual({ ended_at: T0 + 380, updated_at: T0 + 380 });
+			});
+
+			const connA = restarted.connect(tokens.get(roleAId)!, T0 + 460);
+			const connB = restarted.connect(tokens.get(roleBId)!, T0 + 470);
+			expectValidEffects(connA.effects);
+			expectValidEffects(connB.effects);
+			expect(connA.snapshot.match).not.toBeNull();
+			expect(connA.snapshot.match!.id).toBe(matchId);
+			expect(connA.snapshot.match!.phase).toBe('round1_draw');
+			expect(connA.snapshot.match!.round).toBe(1);
+			expect(connA.snapshot.match!.category).toBe('animal');
+			expect(connA.snapshot.match!.phaseDeadline).toBe(T0 + 600);
+			expect(connA.snapshot.match!.self).toMatchObject({ alias: aliasA, roundRole: 'A' });
+			expect(connB.snapshot.match!.self).toMatchObject({ alias: aliasB, roundRole: 'B' });
+			expect(connA.snapshot.match!.self.submission).toEqual({ submitted: true, text: 'cat' });
+			expect(connB.snapshot.match!.self.submission).toEqual({ submitted: true, text: 'Cat' });
+			expect(connA.snapshot.match!.strokes.map((stroke) => stroke.id)).toEqual(['s1', 'f1']);
+			expect(connB.snapshot.match!.strokes.map((stroke) => stroke.id)).toEqual(['s1', 'f1']);
+
+			restarted.tick(T0 + 600);
+			restarted.tick(T0 + 1000);
+			restarted.tick(T0 + 1200);
+			expect(
+				errorCodesFor(
+					restarted.handle(roleAId, { type: 'label_submit', label: 'Moon' }, T0 + 1300),
+					roleAId
+				)
+			).toEqual([]);
+			expect(
+				errorCodesFor(
+					restarted.handle(roleBId, { type: 'bet_submit', guess: 'sun' }, T0 + 1320),
+					roleBId
+				)
+			).toEqual([]);
+			restarted.tick(T0 + 1500);
+			const completed = restarted.tick(T0 + 1900);
+			expectValidEffects(completed);
+			const done = lastSnapshotFor(completed, roleAId);
+			expect(done.match!.phase).toBe('complete');
+			expect(done.match!.clip).toEqual({ id: 'restart_clip_1' });
+
+			const clip = readClip('restart_clip_1', temp.path);
+			expect(clip).not.toBeNull();
+			expect(clip!.rounds[0]).toMatchObject({
+				scribblerAlias: aliasA,
+				finisherAlias: aliasB
+			});
+			expect(clip!.rounds[1]).toMatchObject({
+				scribblerAlias: aliasB,
+				finisherAlias: aliasA
+			});
+			expect(clip!.rounds[0]!.strokes.map((stroke) => stroke.id)).toEqual(['s1', 'f1']);
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('sweeps active matches whose deadline expired during downtime', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository, { readyMs: 3000 });
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository, { readyMs: 3000 });
+			restarted.recover(T0 + 4000);
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query(
+							'SELECT status, phase, phase_deadline, abandoned_at, abandoned_reason, completed_at FROM matches WHERE id = ?'
+						)
+						.get(game.matchId)
+				).toEqual({
+					status: 'abandoned',
+					phase: 'abandoned',
+					phase_deadline: null,
+					abandoned_at: T0 + 4000,
+					abandoned_reason: 'disconnect',
+					completed_at: null
+				});
+				const clipCount = db
+					.query('SELECT COUNT(*) AS count FROM clips WHERE match_id = ?')
+					.get(game.matchId) as { count: number };
+				expect(clipCount.count).toBe(0);
+			});
+
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 4100);
+			expectValidEffects(reconnect.effects);
+			expect(reconnect.snapshot.match!.id).toBe(game.matchId);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('disconnect');
+			expect(reconnect.snapshot.match!.phaseDeadline).toBeNull();
+			expect(reconnect.snapshot.match!.self.alias).toBe(game.aliasA);
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('sweeps an expired active record when lazily restored without boot recovery', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository, { readyMs: 3000 });
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository, { readyMs: 3000 });
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 3100);
+			expectValidEffects(reconnect.effects);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('disconnect');
+			expect(reconnect.snapshot.match!.phaseDeadline).toBeNull();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query(
+							'SELECT status, phase, abandoned_at, abandoned_reason FROM matches WHERE id = ?'
+						)
+						.get(game.matchId)
+				).toEqual({
+					status: 'abandoned',
+					phase: 'abandoned',
+					abandoned_at: T0 + 3100,
+					abandoned_reason: 'disconnect'
+				});
+			});
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('abandons a recovered match at reconnect grace expiry and resumes before it', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository, { readyMs: 3000 });
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository, { readyMs: 3000 });
+			restarted.recover(T0 + 1000);
+			expect(restarted.nextDeadline()).toBe(T0 + 1500);
+
+			const reconnectA = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 1100);
+			expectValidEffects(reconnectA.effects);
+			expect(reconnectA.snapshot.match!.phase).toBe('matched');
+			expect(reconnectA.snapshot.match!.id).toBe(game.matchId);
+			expect(restarted.nextDeadline()).toBe(T0 + 1500);
+
+			const expired = restarted.tick(T0 + 1500);
+			expectValidEffects(expired);
+			const snapA = lastSnapshotFor(expired, game.roleAId);
+			const snapB = lastSnapshotFor(expired, game.roleBId);
+			expect(snapA.match!.phase).toBe('abandoned');
+			expect(snapA.match!.abandonedReason).toBe('disconnect');
+			expect(snapA.match!.phaseDeadline).toBeNull();
+			expect(snapB.match!.phase).toBe('abandoned');
+			expect(restarted.nextDeadline()).toBeNull();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query(
+							'SELECT status, phase, abandoned_at, abandoned_reason FROM matches WHERE id = ?'
+						)
+						.get(game.matchId)
+				).toEqual({
+					status: 'abandoned',
+					phase: 'abandoned',
+					abandoned_at: T0 + 1500,
+					abandoned_reason: 'disconnect'
+				});
+			});
+
+			const reconnectB = restarted.connect(game.tokens.get(game.roleBId)!, T0 + 1600);
+			expectValidEffects(reconnectB.effects);
+			expect(reconnectB.snapshot.match!.phase).toBe('abandoned');
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('lazily restores completed matches and reads their clips after a restart', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const completedEffects = game.engine.tick(T0 + 1900);
+			expectValidEffects(completedEffects);
+			const completed = lastSnapshotFor(completedEffects, game.roleAId);
+			expect(completed.match!.phase).toBe('complete');
+			const clipId = completed.match!.clip!.id;
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 5000);
+			expectValidEffects(reconnect.effects);
+			expect(reconnect.snapshot.self.playerId).toBe(game.roleAId);
+			const match = reconnect.snapshot.match!;
+			expect(match.id).toBe(game.matchId);
+			expect(match.phase).toBe('complete');
+			expect(match.self.alias).toBe(game.aliasA);
+			expect(match.self.roundRole).toBe('B');
+			expect(match.clip).toEqual({ id: clipId });
+			expect(match.completedRounds).toHaveLength(2);
+			expect(match.completedRounds.map((round) => round.outcome)).toEqual(['no_label', 'no_label']);
+
+			const clip = readClip(clipId, temp.path);
+			expect(clip).not.toBeNull();
+			expect(clip!.rounds).toHaveLength(2);
+			expect(readClip('missing', temp.path)).toBeNull();
+			expect(readClip('bad id!', temp.path)).toBeNull();
+
+			const reconnectB = restarted.connect(game.tokens.get(game.roleBId)!, T0 + 5100);
+			expectValidEffects(reconnectB.effects);
+			expect(reconnectB.snapshot.match!.id).toBe(game.matchId);
+			expect(reconnectB.snapshot.match!.clip).toEqual({ id: clipId });
+			expect(reconnectB.snapshot.self.playerId).toBe(game.roleBId);
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('restores each token to its latest match when players have separate later matches', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const { engine, roleAId, roleBId, matchId: match1Id, tokens } = game;
+			const firstComplete = engine.tick(T0 + 1900);
+			expectValidEffects(firstComplete);
+			const clip1 = lastSnapshotFor(firstComplete, roleAId).match!.clip!.id;
+
+			const c = engine.connect(undefined, T0 + 2000);
+			expectValidEffects(engine.handle(roleBId, { type: 'queue_join' }, T0 + 2000));
+			const cQueue = engine.handle(c.playerId, { type: 'queue_join' }, T0 + 2000);
+			expectValidEffects(cQueue);
+			const match2Id = lastSnapshotFor(cQueue, roleBId).match!.id;
+			expect(match2Id).not.toBe(match1Id);
+
+			const secondComplete = engine.tick(T0 + 4000);
+			expectValidEffects(secondComplete);
+			const clip2 = lastSnapshotFor(secondComplete, roleBId).match!.clip!.id;
+			expect(clip2).not.toBe(clip1);
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+
+			const aRestored = restarted.connect(tokens.get(roleAId)!, T0 + 5000);
+			expectValidEffects(aRestored.effects);
+			expect(aRestored.snapshot.match!.id).toBe(match1Id);
+			expect(aRestored.snapshot.match!.clip).toEqual({ id: clip1 });
+
+			const bRestored = restarted.connect(tokens.get(roleBId)!, T0 + 5100);
+			expectValidEffects(bRestored.effects);
+			expect(bRestored.snapshot.match!.id).toBe(match2Id);
+			expect(bRestored.snapshot.match!.clip).toEqual({ id: clip2 });
+
+			const cRestored = restarted.connect(c.token, T0 + 5200);
+			expectValidEffects(cRestored.effects);
+			expect(cRestored.snapshot.match!.id).toBe(match2Id);
+			expect(cRestored.snapshot.match!.clip).toEqual({ id: clip2 });
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('persists clips in saveMatch and serves recovery reads and public clip reads', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const active = temp.repository.loadActiveMatchStates();
+			expect(active).toHaveLength(1);
+			expect(active[0]!.match.id).toBe(game.matchId);
+			expect(active[0]!.participants.map((participant) => participant.role)).toEqual(['A', 'B']);
+			expect(active[0]!.participants.map((participant) => participant.alias)).toEqual([
+				game.aliasA,
+				game.aliasB
+			]);
+			expect(active[0]!.rounds).toEqual([
+				{ round: 1, category: 'animal', label: null, bet: null, resolution: null },
+				{ round: 2, category: 'food', label: null, bet: null, resolution: null }
+			]);
+			expect(active[0]!.clipId).toBeNull();
+
+			const tokenHashA = createHash('sha256').update(game.tokens.get(game.roleAId)!).digest('hex');
+			const tokenHashB = createHash('sha256').update(game.tokens.get(game.roleBId)!).digest('hex');
+			expect(temp.repository.findLatestMatchStateByTokenHash(tokenHashA)?.match.id).toBe(game.matchId);
+			expect(temp.repository.findLatestMatchStateByTokenHash(tokenHashB)?.match.id).toBe(game.matchId);
+			expect(temp.repository.findLatestMatchStateByTokenHash('missing')).toBeNull();
+
+			const completed = {
+				...active[0]!.match,
+				status: 'complete' as const,
+				phase: 'complete' as const,
+				phaseDeadline: null,
+				completedAt: T0 + 1000,
+				updatedAt: T0 + 1000
+			};
+			const payload = sampleClipPayload();
+			temp.repository.saveMatch(completed, undefined, {
+				id: 'clip_test' as ClipId,
+				matchId: game.matchId,
+				payload,
+				createdAt: T0 + 1000
+			});
+
+			expect(temp.repository.loadActiveMatchStates()).toEqual([]);
+			const found = temp.repository.findLatestMatchStateByTokenHash(tokenHashA);
+			expect(found?.match.status).toBe('complete');
+			expect(found?.clipId).toBe('clip_test');
+			expect(readClip('clip_test', temp.path)).toEqual(payload);
+			expect(readClip('missing', temp.path)).toBeNull();
+			expect(readClip('bad id!', temp.path)).toBeNull();
+			expect(readClip('clip_test', join(temp.path, 'missing.db'))).toBeNull();
+		} finally {
+			temp.dispose();
 		}
 	});
 });

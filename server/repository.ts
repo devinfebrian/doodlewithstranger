@@ -1,4 +1,6 @@
+import type { ClipPayload } from '../src/lib/clip';
 import type {
+	ClipId,
 	GamePhase,
 	MatchId,
 	PlayerId,
@@ -80,9 +82,43 @@ export interface PersistedRoundResolution {
 	resolvedAt: number;
 }
 
+export interface PersistedClip {
+	id: ClipId;
+	matchId: MatchId;
+	payload: ClipPayload;
+	createdAt: number;
+}
+
+export interface PersistedParticipantRecord {
+	playerId: PlayerId;
+	alias: string;
+	role: RoundRole;
+	tokenHash: string;
+}
+
+export interface PersistedRoundRecord {
+	round: RoundNumber;
+	category: string;
+	label: PersistedLabel | null;
+	bet: PersistedBet | null;
+	resolution: PersistedRoundResolution | null;
+}
+
+export interface PersistedMatchState {
+	match: PersistedMatch;
+	participants: [PersistedParticipantRecord, PersistedParticipantRecord];
+	strokes: PersistedStroke[];
+	rounds: [PersistedRoundRecord, PersistedRoundRecord];
+	clipId: ClipId | null;
+}
+
 export interface GameRepository {
 	createMatch(match: PersistedMatch, participants: readonly CreateParticipantRecord[]): void;
-	saveMatch(match: PersistedMatch, roles?: readonly ParticipantRoleRecord[]): void;
+	saveMatch(
+		match: PersistedMatch,
+		roles?: readonly ParticipantRoleRecord[],
+		clip?: PersistedClip
+	): void;
 	saveStroke(stroke: PersistedStroke): void;
 	saveLabel(label: PersistedLabel): void;
 	saveBet(bet: PersistedBet): void;
@@ -91,5 +127,7 @@ export interface GameRepository {
 		match: PersistedMatch,
 		roles?: readonly ParticipantRoleRecord[]
 	): void;
+	loadActiveMatchStates(): PersistedMatchState[];
+	findLatestMatchStateByTokenHash(tokenHash: string): PersistedMatchState | null;
 	close(): void;
 }

@@ -69,6 +69,7 @@ describe('Increment 2 protocol parsing', () => {
 						outcome: 'correct'
 					}
 				],
+				clip: null,
 				abandonedReason: null
 			}
 		};
@@ -77,6 +78,32 @@ describe('Increment 2 protocol parsing', () => {
 		if (parsed.ok && parsed.value.type === 'snapshot') {
 			expect(parsed.value.snapshot.match?.roundResult?.outcome).toBe('correct');
 			expect(parsed.value.snapshot.match?.completedRounds).toHaveLength(1);
+			expect(parsed.value.snapshot.match?.clip).toBeNull();
+		}
+
+		const withClip = {
+			...snapshot,
+			match: { ...snapshot.match, clip: { id: 'clip_1' } }
+		};
+		const parsedClip = parseServerMessage(JSON.stringify({ type: 'snapshot', snapshot: withClip }));
+		expect(parsedClip.ok).toBe(true);
+		if (parsedClip.ok && parsedClip.value.type === 'snapshot') {
+			expect(parsedClip.value.snapshot.match?.clip).toEqual({ id: 'clip_1' });
+		}
+
+		for (const badClip of [
+			{ id: 'bad id!' },
+			{ id: '' },
+			{ id: 'x'.repeat(129) },
+			{ id: 42 }
+		]) {
+			const invalid = {
+				...snapshot,
+				match: { ...snapshot.match, clip: badClip }
+			};
+			expect(parseServerMessage(JSON.stringify({ type: 'snapshot', snapshot: invalid })).ok).toBe(
+				false
+			);
 		}
 	});
 });

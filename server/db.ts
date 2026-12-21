@@ -1,13 +1,33 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { parseClipPayload, type ClipPayload } from '../src/lib/clip';
+import {
+	isClipId,
+	type ClipId,
+	type DrawKind,
+	type GamePhase,
+	type MatchId,
+	type PlayerId,
+	type RoundNumber,
+	type RoundOutcome,
+	type RoundRole,
+	type StrokeId,
+	type StrokePoint
+} from '../src/lib/protocol';
 import type {
+	AbandonedReason,
 	CreateParticipantRecord,
 	GameRepository,
+	MatchStatus,
 	ParticipantRoleRecord,
 	PersistedBet,
+	PersistedClip,
 	PersistedLabel,
 	PersistedMatch,
+	PersistedMatchState,
+	PersistedParticipantRecord,
+	PersistedRoundRecord,
 	PersistedRoundResolution,
 	PersistedStroke
 } from './repository';
@@ -84,8 +104,16 @@ CREATE TABLE IF NOT EXISTS bets (
 	FOREIGN KEY (match_id, player_id) REFERENCES participants(match_id, player_id)
 );
 
+CREATE TABLE IF NOT EXISTS clips (
+	id TEXT PRIMARY KEY,
+	match_id TEXT NOT NULL UNIQUE REFERENCES matches(id) ON DELETE CASCADE,
+	payload_json TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_strokes_match_round ON strokes(match_id, round);
 CREATE INDEX IF NOT EXISTS idx_bets_match_round ON bets(match_id, round);
+CREATE INDEX IF NOT EXISTS idx_participants_token_hash ON participants(token_hash);
 `;
 
 export function resolveDatabasePath(env: NodeJS.ProcessEnv = process.env): string {
@@ -148,10 +176,20 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	saveMatch(match: PersistedMatch, roles?: readonly ParticipantRoleRecord[]): void {
+	saveMatch(
+		match: PersistedMatch,
+		roles?: readonly ParticipantRoleRecord[],
+		clip?: PersistedClip
+	): void {
 		this.transaction(() => {
 			this.writeMatch(match);
 			if (roles) this.writeRoles(match.id, roles);
+			if (clip) {
+				this.run(
+					`INSERT INTO clips (id, match_id, payload_json, created_at) VALUES (?, ?, ?, ?)`,
+					[clip.id, clip.matchId, JSON.stringify(clip.payload), clip.createdAt]
+				);
+			}
 		});
 	}
 
@@ -278,8 +316,178 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
+	loadActiveMatchStates(): PersistedMatchState[] {
+		const rows = this.db
+			.query("SELECT id FROM matches WHERE status = 'active' ORDER BY created_at ASC, rowid ASC")
+			.all() as Array<{ id: string }>;
+		return rows.map((row) => this.loadMatchState(row.id as MatchId));
+	}
+
+	findLatestMatchStateByTokenHash(tokenHash: string): PersistedMatchState | null {
+		const row = this.db
+			.query(
+				`SELECT m.id FROM participants p
+				 JOIN matches m ON m.id = p.match_id
+				 WHERE p.token_hash = ?
+				 ORDER BY m.created_at DESC, m.rowid DESC
+				 LIMIT 1`
+			)
+			.get(tokenHash) as { id: string } | null;
+		if (!row) return null;
+		return this.loadMatchState(row.id as MatchId);
+	}
+
 	close(): void {
 		this.db.close();
+	}
+
+	private loadMatchState(matchId: MatchId): PersistedMatchState {
+		const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
+			| MatchRow
+			| null;
+		if (!matchRow) throw new Error('Match row not found');
+		const match: PersistedMatch = {
+			id: matchRow.id as MatchId,
+			status: matchRow.status as MatchStatus,
+			phase: matchRow.phase as GamePhase,
+			round: matchRow.round as RoundNumber,
+			round1Category: matchRow.round1_category,
+			round2Category: matchRow.round2_category,
+			phaseStartedAt: matchRow.phase_started_at,
+			phaseDeadline: matchRow.phase_deadline,
+			createdAt: matchRow.created_at,
+			updatedAt: matchRow.updated_at,
+			completedAt: matchRow.completed_at,
+			abandonedAt: matchRow.abandoned_at,
+			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null
+		};
+
+		const participantRows = this.db
+			.query(
+				`SELECT player_id, alias, role, token_hash
+				 FROM participants WHERE match_id = ? ORDER BY role ASC`
+			)
+			.all(matchId) as ParticipantRow[];
+		if (participantRows.length !== 2) {
+			throw new Error('A match needs exactly two participants');
+		}
+		const participants = participantRows.map(
+			(row): PersistedParticipantRecord => ({
+				playerId: row.player_id as PlayerId,
+				alias: row.alias,
+				role: row.role as RoundRole,
+				tokenHash: row.token_hash
+			})
+		) as [PersistedParticipantRecord, PersistedParticipantRecord];
+
+		const strokeRows = this.db
+			.query(
+				`SELECT stroke_id, round, kind, player_id, points_json, started_at, updated_at, ended_at
+				 FROM strokes WHERE match_id = ? ORDER BY round ASC, started_at ASC, rowid ASC`
+			)
+			.all(matchId) as StrokeRow[];
+		const strokes: PersistedStroke[] = strokeRows.map((row) => {
+			const points: unknown = JSON.parse(row.points_json);
+			if (!Array.isArray(points)) throw new Error('Invalid stroke points');
+			return {
+				matchId,
+				stroke: {
+					id: row.stroke_id as StrokeId,
+					round: row.round as RoundNumber,
+					kind: row.kind as DrawKind,
+					points: points as StrokePoint[]
+				},
+				playerId: row.player_id as PlayerId,
+				startedAt: row.started_at,
+				updatedAt: row.updated_at,
+				endedAt: row.ended_at
+			};
+		});
+
+		const resultRows = this.db
+			.query('SELECT * FROM round_results WHERE match_id = ? ORDER BY round ASC')
+			.all(matchId) as RoundResultRow[];
+		const betRows = this.db
+			.query('SELECT * FROM bets WHERE match_id = ? ORDER BY round ASC')
+			.all(matchId) as BetRow[];
+		const rounds = ([1, 2] as const).map((round): PersistedRoundRecord => {
+			const category = round === 1 ? match.round1Category : match.round2Category;
+			const result = resultRows.find((row) => row.round === round) ?? null;
+			const betRow = betRows.find((row) => row.round === round) ?? null;
+
+			let label: PersistedLabel | null = null;
+			if (result && result.label_text !== null) {
+				if (
+					result.label_player_id === null ||
+					result.label_normalized === null ||
+					result.label_submitted_at === null
+				) {
+					throw new Error('Incomplete persisted label');
+				}
+				label = {
+					matchId,
+					round,
+					category,
+					playerId: result.label_player_id as PlayerId,
+					text: result.label_text,
+					normalizedText: result.label_normalized,
+					submittedAt: result.label_submitted_at
+				};
+			}
+
+			let bet: PersistedBet | null = null;
+			if (betRow && betRow.guess_text !== null) {
+				if (
+					betRow.guess_normalized === null ||
+					betRow.submitted_at === null ||
+					!betRow.player_id
+				) {
+					throw new Error('Incomplete persisted bet');
+				}
+				bet = {
+					matchId,
+					round,
+					playerId: betRow.player_id as PlayerId,
+					guess: betRow.guess_text,
+					normalizedGuess: betRow.guess_normalized,
+					submittedAt: betRow.submitted_at
+				};
+			}
+
+			let resolution: PersistedRoundResolution | null = null;
+			if (result && result.outcome !== null && result.resolved_at !== null) {
+				if (result.bet_player_id === null) {
+					throw new Error('Resolved round missing bet player');
+				}
+				resolution = {
+					matchId,
+					round,
+					category,
+					labelPlayerId: result.label_player_id as PlayerId | null,
+					labelText: result.label_text,
+					labelNormalized: result.label_normalized,
+					labelSubmittedAt: result.label_submitted_at,
+					betPlayerId: result.bet_player_id as PlayerId,
+					outcome: result.outcome as RoundOutcome,
+					resolvedAt: result.resolved_at
+				};
+			} else if (result && (result.outcome !== null || result.resolved_at !== null)) {
+				throw new Error('Incomplete persisted round resolution');
+			}
+
+			return { round, category, label, bet, resolution };
+		}) as [PersistedRoundRecord, PersistedRoundRecord];
+
+		const clipRow = this.db.query('SELECT id FROM clips WHERE match_id = ?').get(matchId) as
+			| { id: string }
+			| null;
+		return {
+			match,
+			participants,
+			strokes,
+			rounds,
+			clipId: clipRow ? (clipRow.id as ClipId) : null
+		};
 	}
 
 	private writeMatch(match: PersistedMatch): void {
@@ -334,6 +542,85 @@ export class SqliteGameRepository implements GameRepository {
 	}
 }
 
+interface MatchRow {
+	id: string;
+	status: string;
+	phase: string;
+	round: number;
+	round1_category: string;
+	round2_category: string;
+	phase_started_at: number | null;
+	phase_deadline: number | null;
+	created_at: number;
+	updated_at: number;
+	completed_at: number | null;
+	abandoned_at: number | null;
+	abandoned_reason: string | null;
+}
+
+interface ParticipantRow {
+	player_id: string;
+	alias: string;
+	role: string;
+	token_hash: string;
+}
+
+interface StrokeRow {
+	stroke_id: string;
+	round: number;
+	kind: string;
+	player_id: string;
+	points_json: string;
+	started_at: number;
+	updated_at: number;
+	ended_at: number | null;
+}
+
+interface RoundResultRow {
+	round: number;
+	category: string;
+	label_player_id: string | null;
+	label_text: string | null;
+	label_normalized: string | null;
+	label_submitted_at: number | null;
+	bet_player_id: string | null;
+	outcome: string | null;
+	resolved_at: number | null;
+}
+
+interface BetRow {
+	round: number;
+	player_id: string;
+	guess_text: string | null;
+	guess_normalized: string | null;
+	submitted_at: number | null;
+}
+
 export function openGameRepository(path: string = resolveDatabasePath()): SqliteGameRepository {
 	return new SqliteGameRepository(path);
+}
+
+export function readClip(
+	clipId: string,
+	path: string = resolveDatabasePath()
+): ClipPayload | null {
+	if (!isClipId(clipId)) return null;
+	let db: Database | null = null;
+	try {
+		db = new Database(path, { readonly: true });
+		db.run('PRAGMA busy_timeout = 5000');
+		const row = db.query('SELECT payload_json FROM clips WHERE id = ?').get(clipId) as {
+			payload_json: string;
+		} | null;
+		if (!row) return null;
+		return parseClipPayload(row.payload_json);
+	} catch {
+		return null;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// Ignore close errors for a best-effort public read.
+		}
+	}
 }

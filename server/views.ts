@@ -1,5 +1,6 @@
 import {
 	drawKindForPhase,
+	type ClipId,
 	type GamePhase,
 	type MatchId,
 	type MatchView,
@@ -29,6 +30,7 @@ export interface MatchViewState {
 	labels: [SubmissionState | null, SubmissionState | null];
 	bets: [SubmissionState | null, SubmissionState | null];
 	results: [RoundResultView | null, RoundResultView | null];
+	clipId: ClipId | null;
 	abandonedReason: AbandonedReason | null;
 }
 
@@ -120,6 +122,7 @@ export function buildMatchView(
 		strokes: visibleStrokes(state, viewerId),
 		roundResult: currentResult !== null ? cloneRoundResult(currentResult) : null,
 		completedRounds,
+		clip: state.clipId !== null ? { id: state.clipId } : null,
 		abandonedReason: state.abandonedReason
 	};
 }

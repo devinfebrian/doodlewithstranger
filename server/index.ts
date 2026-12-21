@@ -61,6 +61,7 @@ const port = readPort();
 
 const repository = openGameRepository(resolveDatabasePath());
 const engine = new GameEngine({ repository });
+engine.recover(Date.now());
 const playerSockets = new Map<PlayerId, ServerWebSocket<SocketState>>();
 const allSockets = new Set<ServerWebSocket<SocketState>>();
 let timer: Timer | null = null;
@@ -228,6 +229,7 @@ const server = Bun.serve<SocketState>({
 });
 
 console.log(`doodle game server listening on http://${server.hostname ?? host}:${server.port ?? port}`);
+scheduleTimer();
 
 function shutdown(): void {
 	if (stopping) return;

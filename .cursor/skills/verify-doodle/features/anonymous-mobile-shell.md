@@ -39,4 +39,4 @@ Preconditions:
 - The reconnect banner is transient and may not be visible in a screenshot if reconnection completes in one animation frame. Assert the final `data-connection="online"` and same phase; do not require catching the banner in E2E.
 - The game server runs in its own process. Check `.verify/server.log` for browser runs started by the helper, or your manual server log otherwise.
 - The anonymous note is copy, not proof. The proof is the absence of chat/name/account controls outside draw and the server-generated aliases.
-- Increment 2 intentionally has the role-specific draw input, so do not assert "zero inputs everywhere" during a draw phase; assert absence outside draw and form shape inside draw.
+- Doodle intentionally has the role-specific draw input, so do not assert "zero inputs everywhere" during a draw phase; assert absence outside draw, on complete, and on the clip page, and form shape inside draw.

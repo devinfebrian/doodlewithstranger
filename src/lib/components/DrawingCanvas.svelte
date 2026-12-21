@@ -3,6 +3,11 @@
 	import type { DrawKind, StrokePoint, StrokeView } from '#lib/protocol.ts';
 	import type { GameSession } from '#lib/client/session.svelte.ts';
 	import { normalizePoint, type LiveStroke } from '#lib/client/strokes.svelte.ts';
+	import {
+		LOGICAL_CANVAS_SIZE,
+		applyStrokeStyle,
+		renderStrokeFull
+	} from '#lib/stroke-render.ts';
 
 	interface Props {
 		session: GameSession;
@@ -17,12 +22,7 @@
 
 	let { session, canDraw }: Props = $props();
 
-	const LOGICAL_SIZE = 1000;
 	const MAX_DPR = 2;
-	const STROKE_STYLES: Record<DrawKind, { color: string; width: number }> = {
-		scribble: { color: '#8a8072', width: 16 },
-		finish: { color: '#1c1916', width: 12 }
-	};
 
 	let canvasEl: HTMLCanvasElement | undefined = $state();
 	let cssSize = $state(0);
@@ -51,51 +51,20 @@
 		return 'Drawing canvas. Final drawing, not editable.';
 	});
 
-	function applyStyle(ctx: CanvasRenderingContext2D, kind: DrawKind): void {
-		const style = STROKE_STYLES[kind];
-		ctx.strokeStyle = style.color;
-		ctx.fillStyle = style.color;
-		ctx.lineWidth = style.width;
-		ctx.lineCap = 'round';
-		ctx.lineJoin = 'round';
-	}
-
-	function drawDot(ctx: CanvasRenderingContext2D, point: StrokePoint, radius: number): void {
-		ctx.beginPath();
-		ctx.arc(point.x * LOGICAL_SIZE, point.y * LOGICAL_SIZE, radius, 0, Math.PI * 2);
-		ctx.fill();
-	}
-
-	function renderStrokeFull(ctx: CanvasRenderingContext2D, stroke: RenderStroke): void {
-		const points = stroke.points;
-		if (points.length === 0) return;
-		applyStyle(ctx, stroke.kind);
-		if (points.length === 1) {
-			drawDot(ctx, points[0], STROKE_STYLES[stroke.kind].width / 2);
-			return;
-		}
-		ctx.beginPath();
-		ctx.moveTo(points[0].x * LOGICAL_SIZE, points[0].y * LOGICAL_SIZE);
-		for (let i = 1; i < points.length; i += 1) {
-			ctx.lineTo(points[i].x * LOGICAL_SIZE, points[i].y * LOGICAL_SIZE);
-		}
-		ctx.stroke();
-	}
-
 	function drawIncrement(ctx: CanvasRenderingContext2D, stroke: RenderStroke, drawn: number): void {
 		const points = stroke.points;
 		if (drawn === 0) {
 			renderStrokeFull(ctx, stroke);
 			return;
 		}
-		applyStyle(ctx, stroke.kind);
+		applyStrokeStyle(ctx, stroke.kind);
 		for (let i = drawn; i < points.length; i += 1) {
 			const from = points[i - 1];
 			const to = points[i];
 			if (from.x === to.x && from.y === to.y) continue;
 			ctx.beginPath();
-			ctx.moveTo(from.x * LOGICAL_SIZE, from.y * LOGICAL_SIZE);
-			ctx.lineTo(to.x * LOGICAL_SIZE, to.y * LOGICAL_SIZE);
+			ctx.moveTo(from.x * LOGICAL_CANVAS_SIZE, from.y * LOGICAL_CANVAS_SIZE);
+			ctx.lineTo(to.x * LOGICAL_CANVAS_SIZE, to.y * LOGICAL_CANVAS_SIZE);
 			ctx.stroke();
 		}
 	}
@@ -111,7 +80,7 @@
 		}
 		const ctx = el.getContext('2d');
 		if (!ctx) return;
-		const scale = backing / LOGICAL_SIZE;
+		const scale = backing / LOGICAL_CANVAS_SIZE;
 		ctx.setTransform(scale, 0, 0, scale, 0, 0);
 		ctx.globalAlpha = 1;
 
@@ -119,7 +88,7 @@
 		if (key !== geometryKey || base !== renderedBase) {
 			geometryKey = key;
 			renderedBase = base;
-			ctx.clearRect(0, 0, LOGICAL_SIZE, LOGICAL_SIZE);
+			ctx.clearRect(0, 0, LOGICAL_CANVAS_SIZE, LOGICAL_CANVAS_SIZE);
 			for (const stroke of base) renderStrokeFull(ctx, stroke);
 			drawnCounts = new Map();
 			for (const stroke of live) {
