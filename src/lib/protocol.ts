@@ -1,6 +1,6 @@
 import * as v from 'valibot';
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export const GAME_PHASES = [
 	'matched',
@@ -20,7 +20,13 @@ export const MAX_POINTS_PER_STROKE = 2048;
 export const MAX_STROKES_PER_ROUND = 300;
 export const MAX_POINTS_PER_ROUND = 16_000;
 export const MAX_TOKEN_LENGTH = 128;
+export const MAX_LABEL_LENGTH = 40;
+export const MAX_BET_LENGTH = 40;
+export const MAX_SUBMISSION_RAW_LENGTH = 256;
 export const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
+
+export const ROUND_OUTCOMES = ['correct', 'incorrect', 'no_label', 'no_bet'] as const;
+export const ABANDONED_REASONS = ['disconnect', 'persistence'] as const;
 
 const STROKE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -106,10 +112,23 @@ const StrokeViewSchema = v.object({
 	kind: DrawKindSchema,
 	points: v.pipe(v.array(StrokePointSchema), v.maxLength(MAX_POINTS_PER_STROKE))
 });
+const RoundOutcomeSchema = v.picklist(ROUND_OUTCOMES);
+const SelfSubmissionViewSchema = v.strictObject({
+	submitted: v.boolean(),
+	text: v.nullable(v.pipe(v.string(), v.minLength(1), v.maxLength(40)))
+});
+const RoundResultViewSchema = v.strictObject({
+	round: RoundSchema,
+	category: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
+	label: v.nullable(v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_LABEL_LENGTH))),
+	guess: v.nullable(v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_BET_LENGTH))),
+	outcome: RoundOutcomeSchema
+});
 const MatchSelfViewSchema = v.object({
 	alias: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
 	roundRole: RoundRoleSchema,
-	canDraw: v.boolean()
+	canDraw: v.boolean(),
+	submission: SelfSubmissionViewSchema
 });
 const MatchOpponentViewSchema = v.object({
 	alias: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
@@ -126,7 +145,9 @@ const MatchViewSchema = v.object({
 	self: MatchSelfViewSchema,
 	opponent: MatchOpponentViewSchema,
 	strokes: v.pipe(v.array(StrokeViewSchema), v.maxLength(MAX_STROKES_PER_ROUND)),
-	abandonedReason: v.nullable(v.picklist(['disconnect']))
+	roundResult: v.nullable(RoundResultViewSchema),
+	completedRounds: v.pipe(v.array(RoundResultViewSchema), v.maxLength(2)),
+	abandonedReason: v.nullable(v.picklist(ABANDONED_REASONS))
 });
 const SelfViewSchema = v.object({
 	playerId: PlayerIdSchema,
@@ -166,7 +187,13 @@ export const SERVER_ERROR_CODES = [
 	'not_drawing',
 	'unknown_stroke',
 	'stroke_in_progress',
-	'limit_exceeded'
+	'limit_exceeded',
+	'invalid_submission',
+	'wrong_role',
+	'wrong_phase',
+	'duplicate_submission',
+	'late_submission',
+	'persistence_failed'
 ] as const;
 
 const ServerErrorCodeSchema = v.picklist(SERVER_ERROR_CODES);
@@ -190,6 +217,14 @@ const ClientMessageSchema = v.variant('type', [
 		points: v.pipe(v.array(RawPointSchema), v.minLength(1), v.maxLength(MAX_BATCH_POINTS))
 	}),
 	v.object({ type: v.literal('stroke_end'), strokeId: StrokeIdSchema }),
+	v.strictObject({
+		type: v.literal('label_submit'),
+		label: v.pipe(v.string(), v.maxLength(MAX_SUBMISSION_RAW_LENGTH))
+	}),
+	v.strictObject({
+		type: v.literal('bet_submit'),
+		guess: v.pipe(v.string(), v.maxLength(MAX_SUBMISSION_RAW_LENGTH))
+	}),
 	v.object({ type: v.literal('ping') })
 ]);
 
@@ -214,6 +249,9 @@ export type StrokePoint = v.InferOutput<typeof StrokePointSchema>;
 export type RawPoint = v.InferOutput<typeof RawPointSchema>;
 export type StrokeView = v.InferOutput<typeof StrokeViewSchema>;
 export type SelfView = v.InferOutput<typeof SelfViewSchema>;
+export type SelfSubmissionView = v.InferOutput<typeof SelfSubmissionViewSchema>;
+export type RoundOutcome = v.InferOutput<typeof RoundOutcomeSchema>;
+export type RoundResultView = v.InferOutput<typeof RoundResultViewSchema>;
 export type MatchSelfView = v.InferOutput<typeof MatchSelfViewSchema>;
 export type MatchOpponentView = v.InferOutput<typeof MatchOpponentViewSchema>;
 export type MatchView = v.InferOutput<typeof MatchViewSchema>;

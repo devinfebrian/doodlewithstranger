@@ -1185,6 +1185,282 @@ describe('GameEngine reconnect and disconnect grace', () => {
 	});
 });
 
+describe('GameEngine submissions', () => {
+	it('validates and locks label and bet submissions with safe errors and unchanged revisions', () => {
+		const { engine, tokens, roleAId, roleBId } = setupPair({ categories: ['animal', 'food'] });
+		const beforeMatched = engine.connect(tokens.get(roleBId)!, T0 + 10).snapshot.revision;
+		const matchedLabel = engine.handle(
+			roleBId,
+			{ type: 'label_submit', label: 'EarlyLabel' },
+			T0 + 10
+		);
+		expect(errorCodesFor(matchedLabel, roleBId)).toEqual(['wrong_phase']);
+		const matchedBet = engine.handle(
+			roleAId,
+			{ type: 'bet_submit', guess: 'EarlyBet' },
+			T0 + 10
+		);
+		expect(errorCodesFor(matchedBet, roleAId)).toEqual(['wrong_phase']);
+		expect(engine.connect(tokens.get(roleBId)!, T0 + 10).snapshot.revision).toBe(beforeMatched);
+
+		engine.tick(T0 + 18000);
+		const revisionAtDraw = engine.connect(tokens.get(roleBId)!, T0 + 18001).snapshot.revision;
+
+		const wrongRoleLabel = engine.handle(
+			roleAId,
+			{ type: 'label_submit', label: 'SneakyLabel' },
+			T0 + 18010
+		);
+		expectValidMessages(wrongRoleLabel);
+		expect(errorCodesFor(wrongRoleLabel, roleAId)).toEqual(['wrong_role']);
+		const wrongRoleBet = engine.handle(
+			roleBId,
+			{ type: 'bet_submit', guess: 'SneakyGuess' },
+			T0 + 18010
+		);
+		expect(errorCodesFor(wrongRoleBet, roleBId)).toEqual(['wrong_role']);
+
+		const invalidCases: Array<[typeof roleBId, 'label_submit' | 'bet_submit', string]> = [
+			[roleBId, 'label_submit', '   '],
+			[roleBId, 'label_submit', 'x'.repeat(41)],
+			[roleAId, 'bet_submit', ''],
+			[roleAId, 'bet_submit', 'y'.repeat(41)]
+		];
+		const rejected: Effect[] = [...wrongRoleLabel, ...wrongRoleBet, ...matchedLabel, ...matchedBet];
+		for (const [playerId, type, text] of invalidCases) {
+			const effects = engine.handle(
+				playerId,
+				type === 'label_submit' ? { type, label: text } : { type, guess: text },
+				T0 + 18020
+			);
+			expectValidMessages(effects);
+			expect(errorCodesFor(effects, playerId)).toEqual(['invalid_submission']);
+			rejected.push(...effects);
+		}
+		expect(engine.connect(tokens.get(roleBId)!, T0 + 18020).snapshot.revision).toBe(revisionAtDraw);
+		const rejectedJson = JSON.stringify(rejected);
+		expect(rejectedJson).not.toContain('Sneaky');
+		expect(rejectedJson).not.toContain('Early');
+		expect(rejectedJson).not.toContain('x'.repeat(10));
+		expect(rejectedJson).not.toContain('y'.repeat(10));
+
+		const labelEffects = engine.handle(
+			roleBId,
+			{ type: 'label_submit', label: '  Ice   Cream!  ' },
+			T0 + 18100
+		);
+		expectValidMessages(labelEffects);
+		const labelViewB = lastSnapshotFor(labelEffects, roleBId);
+		const labelViewA = lastSnapshotFor(labelEffects, roleAId);
+		expect(labelViewB.match!.self.submission).toEqual({
+			submitted: true,
+			text: 'Ice   Cream!'
+		});
+		expect(labelViewA.match!.self.submission).toEqual({ submitted: false, text: null });
+		const revisionAfterLabel = labelViewB.revision;
+		expect(revisionAfterLabel).toBeGreaterThan(revisionAtDraw);
+
+		const duplicateLabel = engine.handle(
+			roleBId,
+			{ type: 'label_submit', label: 'SecondLabel' },
+			T0 + 18110
+		);
+		expect(errorCodesFor(duplicateLabel, roleBId)).toEqual(['duplicate_submission']);
+		expect(JSON.stringify(duplicateLabel)).not.toContain('SecondLabel');
+		expect(engine.connect(tokens.get(roleBId)!, T0 + 18110).snapshot.revision).toBe(
+			revisionAfterLabel
+		);
+		expect(engine.connect(tokens.get(roleBId)!, T0 + 18110).snapshot.match!.self.submission).toEqual({
+			submitted: true,
+			text: 'Ice   Cream!'
+		});
+
+		const betEffects = engine.handle(roleAId, { type: 'bet_submit', guess: ' ice cream ' }, T0 + 18200);
+		expectValidMessages(betEffects);
+		expect(lastSnapshotFor(betEffects, roleAId).match!.self.submission).toEqual({
+			submitted: true,
+			text: 'ice cream'
+		});
+		const revisionAfterBet = lastSnapshotFor(betEffects, roleAId).revision;
+		expect(revisionAfterBet).toBeGreaterThan(revisionAfterLabel);
+
+		const duplicateBet = engine.handle(
+			roleAId,
+			{ type: 'bet_submit', guess: 'SecondGuess' },
+			T0 + 18210
+		);
+		expect(errorCodesFor(duplicateBet, roleAId)).toEqual(['duplicate_submission']);
+		expect(JSON.stringify(duplicateBet)).not.toContain('SecondGuess');
+		expect(engine.connect(tokens.get(roleAId)!, T0 + 18210).snapshot.revision).toBe(
+			revisionAfterBet
+		);
+	});
+
+	it('rejects submissions whose normalized text is empty', () => {
+		const { engine, tokens, roleAId, roleBId } = setupPair({ categories: ['animal', 'food'] });
+		engine.tick(T0 + 18000);
+		const revisionAtDraw = engine.connect(tokens.get(roleBId)!, T0 + 18001).snapshot.revision;
+
+		const punctuationLabel = engine.handle(
+			roleBId,
+			{ type: 'label_submit', label: '  !!!  ' },
+			T0 + 18010
+		);
+		const punctuationBet = engine.handle(
+			roleAId,
+			{ type: 'bet_submit', guess: '...' },
+			T0 + 18010
+		);
+		expectValidMessages(punctuationLabel);
+		expectValidMessages(punctuationBet);
+		expect(errorCodesFor(punctuationLabel, roleBId)).toEqual(['invalid_submission']);
+		expect(errorCodesFor(punctuationBet, roleAId)).toEqual(['invalid_submission']);
+		const rejectedJson = JSON.stringify([...punctuationLabel, ...punctuationBet]);
+		expect(rejectedJson).not.toContain('!!!');
+		expect(rejectedJson).not.toContain('...');
+		expect(engine.connect(tokens.get(roleBId)!, T0 + 18020).snapshot.revision).toBe(revisionAtDraw);
+	});
+
+	it('keeps pre-reveal submissions private and reveals both texts on resolution', () => {
+		const { engine, tokens, roleAId, roleBId, snapA } = setupPair({ categories: ['animal', 'food'] });
+		const category = snapA.match!.category!;
+		engine.tick(T0 + 18000);
+		expect(errorCodesFor(engine.handle(roleBId, { type: 'label_submit', label: 'Zebra' }, T0 + 18100), roleBId)).toEqual([]);
+		expect(errorCodesFor(engine.handle(roleAId, { type: 'bet_submit', guess: 'giraffe' }, T0 + 18200), roleAId)).toEqual([]);
+
+		const viewA = engine.connect(tokens.get(roleAId)!, T0 + 18300);
+		const viewB = engine.connect(tokens.get(roleBId)!, T0 + 18300);
+		const jsonA = JSON.stringify(viewA.snapshot.match);
+		const jsonB = JSON.stringify(viewB.snapshot.match);
+		expect(jsonA).not.toContain('Zebra');
+		expect(jsonA).not.toContain('zebra');
+		expect(jsonA).not.toContain('"roundResult":{"');
+		expect(jsonB).not.toContain('giraffe');
+		expect(jsonB).not.toContain('Giraffe');
+		expect(jsonB).not.toContain('"roundResult":{"');
+		expect(jsonA).toContain('"completedRounds":[]');
+		expect(jsonB).toContain('"completedRounds":[]');
+		expect(viewA.snapshot.match!.self.submission).toEqual({
+			submitted: true,
+			text: 'giraffe'
+		});
+		expect(viewB.snapshot.match!.self.submission).toEqual({
+			submitted: true,
+			text: 'Zebra'
+		});
+
+		const toReveal = engine.tick(T0 + 63000);
+		expectValidMessages(toReveal);
+		const revealA = lastSnapshotFor(toReveal, roleAId);
+		const revealB = lastSnapshotFor(toReveal, roleBId);
+		const expected = {
+			round: 1,
+			category,
+			label: 'Zebra',
+			guess: 'giraffe',
+			outcome: 'incorrect'
+		};
+		expect(revealA.match!.roundResult).toEqual(expected);
+		expect(revealB.match!.roundResult).toEqual(expected);
+		expect(revealA.match!.completedRounds).toEqual([expected]);
+		expect(revealB.match!.completedRounds).toEqual([expected]);
+		const revisionAtReveal = revealA.revision;
+
+		const lateLabel = engine.handle(roleBId, { type: 'label_submit', label: 'Later' }, T0 + 64000);
+		const lateBet = engine.handle(roleAId, { type: 'bet_submit', guess: 'later' }, T0 + 64000);
+		expect(errorCodesFor(lateLabel, roleBId)).toEqual(['late_submission']);
+		expect(errorCodesFor(lateBet, roleAId)).toEqual(['late_submission']);
+		expect(JSON.stringify([...lateLabel, ...lateBet])).not.toContain('Later');
+		expect(JSON.stringify([...lateLabel, ...lateBet])).not.toContain('later');
+		expect(engine.connect(tokens.get(roleAId)!, T0 + 64000).snapshot.revision).toBe(revisionAtReveal);
+
+		const toRound2 = engine.tick(T0 + 73000);
+		expectValidMessages(toRound2);
+		const round2A = lastSnapshotFor(toRound2, roleAId);
+		const round2B = lastSnapshotFor(toRound2, roleBId);
+		expect(round2A.match!.phase).toBe('round2_scribble');
+		expect(round2A.match!.category).not.toBe(category);
+		expect(round2A.match!.roundResult).toBeNull();
+		expect(round2A.match!.completedRounds).toEqual([expected]);
+		expect(round2A.match!.self.submission).toEqual({ submitted: false, text: null });
+		expect(round2B.match!.self.submission).toEqual({ submitted: false, text: null });
+		expect(round2A.match!.self.roundRole).toBe('B');
+		expect(round2B.match!.self.roundRole).toBe('A');
+	});
+
+	it('resolves correct, incorrect, no_label, and no_bet with no_label precedence', () => {
+		const runRound = (label?: string, guess?: string) => {
+			const { engine, roleAId, roleBId, snapA } = setupPair({ categories: ['animal', 'food'] });
+			engine.tick(T0 + 18000);
+			if (label !== undefined) {
+				engine.handle(roleBId, { type: 'label_submit', label }, T0 + 18100);
+			}
+			if (guess !== undefined) {
+				engine.handle(roleAId, { type: 'bet_submit', guess }, T0 + 18200);
+			}
+			const effects = engine.tick(T0 + 63000);
+			expectValidMessages(effects);
+			return {
+				engine,
+				roleAId,
+				roleBId,
+				category: snapA.match!.category!,
+				snapshot: lastSnapshotFor(effects, roleAId)
+			};
+		};
+
+		const noLabelWithBet = runRound(undefined, 'cat');
+		expect(noLabelWithBet.snapshot.match!.roundResult).toEqual({
+			round: 1,
+			category: noLabelWithBet.category,
+			label: null,
+			guess: 'cat',
+			outcome: 'no_label'
+		});
+
+		const noLabelNoBet = runRound();
+		expect(noLabelNoBet.snapshot.match!.roundResult).toEqual({
+			round: 1,
+			category: noLabelNoBet.category,
+			label: null,
+			guess: null,
+			outcome: 'no_label'
+		});
+
+		const noBet = runRound('Cat');
+		expect(noBet.snapshot.match!.roundResult).toEqual({
+			round: 1,
+			category: noBet.category,
+			label: 'Cat',
+			guess: null,
+			outcome: 'no_bet'
+		});
+
+		const correct = runRound('  Ice   Cream! ', 'ice cream');
+		expect(correct.snapshot.match!.roundResult).toEqual({
+			round: 1,
+			category: correct.category,
+			label: 'Ice   Cream!',
+			guess: 'ice cream',
+			outcome: 'correct'
+		});
+
+		const incorrect = runRound('cat', 'cats');
+		expect(incorrect.snapshot.match!.roundResult).toEqual({
+			round: 1,
+			category: incorrect.category,
+			label: 'cat',
+			guess: 'cats',
+			outcome: 'incorrect'
+		});
+
+		const completed = incorrect.engine.tick(T0 + 73000);
+		expect(completed.length).toBeGreaterThan(0);
+		const round2A = incorrect.roleBId;
+		expect(errorCodesFor(incorrect.engine.handle(round2A, { type: 'label_submit', label: 'x' }, T0 + 150000), round2A)).toEqual(['late_submission']);
+	});
+});
+
 describe('protocol parsing', () => {
 	it('accepts representative valid client frames', () => {
 		const cases: Array<[string, Record<string, unknown>]> = [

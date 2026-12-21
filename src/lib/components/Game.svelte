@@ -26,7 +26,13 @@
 	let connectionLabel = $derived(CONNECTION_LABELS[connection]);
 </script>
 
-<main class="game" data-testid="game" data-phase={phase} data-connection={connection}>
+<main
+	class="game"
+	data-testid="game"
+	data-phase={phase}
+	data-connection={connection}
+	data-match-id={match?.id ?? ''}
+>
 	<header class="masthead">
 		<div class="brand">
 			<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
