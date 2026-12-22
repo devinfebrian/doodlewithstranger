@@ -12,7 +12,8 @@ import {
 	type Snapshot,
 	type StrokeId
 } from '../src/lib/protocol';
-import { GameEngine, type Effect, type EngineOptions } from './engine';
+import { classifyPersistedMatch, GameEngine, type Effect, type EngineOptions } from './engine';
+import type { GameRepository, PersistedMatchState } from './repository';
 
 const T0 = 1_000_000;
 const DEFAULT_CATEGORIES = ['animal', 'food', 'vehicle', 'object', 'place', 'nature'];
@@ -92,6 +93,145 @@ function setupPair(options: EngineOptions = {}) {
 function pointsArray(count: number, x = 0.5, y = 0.5) {
 	return Array.from({ length: count }, () => ({ x, y }));
 }
+
+class CountingRepository implements GameRepository {
+	createStrokeCalls = 0;
+	appendCalls = 0;
+	endCalls = 0;
+	appendPayloadPoints: number[] = [];
+	createStroke(..._args: Parameters<GameRepository['createStroke']>): void {
+		this.createStrokeCalls++;
+	}
+	appendStrokePoints(...args: Parameters<GameRepository['appendStrokePoints']>): void {
+		this.appendCalls++;
+		this.appendPayloadPoints.push(args[2].length);
+	}
+	endStroke(..._args: Parameters<GameRepository['endStroke']>): void {
+		this.endCalls++;
+	}
+	createMatch(..._args: Parameters<GameRepository['createMatch']>): void {}
+	saveMatch(..._args: Parameters<GameRepository['saveMatch']>): void {}
+	saveLabel(..._args: Parameters<GameRepository['saveLabel']>): void {}
+	saveBet(..._args: Parameters<GameRepository['saveBet']>): void {}
+	resolveRound(..._args: Parameters<GameRepository['resolveRound']>): void {}
+	listActiveMatchIds(
+		..._args: Parameters<GameRepository['listActiveMatchIds']>
+	): ReturnType<GameRepository['listActiveMatchIds']> {
+		return [];
+	}
+	findLatestMatchIdByTokenHash(
+		..._args: Parameters<GameRepository['findLatestMatchIdByTokenHash']>
+	): null {
+		return null;
+	}
+	loadMatchState(..._args: Parameters<GameRepository['loadMatchState']>): never {
+		throw new Error('No persisted match');
+	}
+	loadMatchIdentity(..._args: Parameters<GameRepository['loadMatchIdentity']>): null {
+		return null;
+	}
+	abandonMatchById(..._args: Parameters<GameRepository['abandonMatchById']>): void {}
+	close(): void {}
+}
+
+function makePersistedState(
+	overrides: {
+		status?: PersistedMatchState['match']['status'];
+		phase?: PersistedMatchState['match']['phase'];
+		deadline?: number | null;
+		roles?: [string, string];
+	} = {}
+): PersistedMatchState {
+	return {
+		match: {
+			id: 'm1' as never,
+			status: overrides.status ?? 'active',
+			phase: overrides.phase ?? 'round1_scribble',
+			round: 1,
+			round1Category: 'animal',
+			round2Category: 'food',
+			phaseStartedAt: T0,
+			phaseDeadline: overrides.deadline === undefined ? T0 + 1000 : overrides.deadline,
+			createdAt: T0,
+			updatedAt: T0,
+			completedAt: null,
+			abandonedAt: null,
+			abandonedReason: null,
+			round1ScribblerId: 'p1' as never,
+			round1ScribbleRevealed: false,
+			round2ScribbleRevealed: false
+		},
+		participants: [
+			{ playerId: 'p1' as never, alias: 'A1', role: (overrides.roles?.[0] ?? 'A') as never, tokenHash: 'h1' },
+			{ playerId: 'p2' as never, alias: 'A2', role: (overrides.roles?.[1] ?? 'B') as never, tokenHash: 'h2' }
+		] as PersistedMatchState['participants'],
+		strokes: [],
+		rounds: [
+			{ round: 1, category: 'animal', label: null, bet: null, resolution: null },
+			{ round: 2, category: 'food', label: null, bet: null, resolution: null }
+		] as PersistedMatchState['rounds'],
+		clipId: null
+	};
+}
+
+describe('classifyPersistedMatch', () => {
+	it('restores a valid active match before its deadline', () => {
+		expect(classifyPersistedMatch(makePersistedState(), T0 + 500)).toBe('restore');
+	});
+
+	it('abandons disconnect when the deadline has passed', () => {
+		expect(classifyPersistedMatch(makePersistedState(), T0 + 1500)).toBe('abandon-disconnect');
+	});
+
+	it('abandons persistence for a null deadline active match', () => {
+		expect(classifyPersistedMatch(makePersistedState({ deadline: null }), T0)).toBe(
+			'abandon-persistence'
+		);
+	});
+
+	it('abandons persistence for same-role participants', () => {
+		expect(classifyPersistedMatch(makePersistedState({ roles: ['A', 'A'] }), T0)).toBe(
+			'abandon-persistence'
+		);
+	});
+
+	it('abandons persistence for an unknown phase', () => {
+		expect(classifyPersistedMatch(makePersistedState({ phase: 'bogus_phase' as never }), T0)).toBe(
+			'abandon-persistence'
+		);
+	});
+
+	it('passes terminal matches through untouched past any deadline', () => {
+		expect(
+			classifyPersistedMatch(makePersistedState({ status: 'complete', phase: 'complete' }), T0 + 9999)
+		).toBe('restore');
+		expect(
+			classifyPersistedMatch(
+				makePersistedState({ status: 'abandoned', phase: 'abandoned' }),
+				T0 + 9999
+			)
+		).toBe('restore');
+	});
+
+	it('abandons persistence for status and phase mismatches', () => {
+		const mismatches: Array<
+			[PersistedMatchState['match']['status'], PersistedMatchState['match']['phase'], number | null]
+		> = [
+			['complete', 'round1_draw', T0 - 15000],
+			['complete', 'round1_draw', null],
+			['complete', 'abandoned', null],
+			['abandoned', 'round1_draw', T0 + 1000],
+			['abandoned', 'complete', null],
+			['active', 'complete', null],
+			['active', 'abandoned', T0 + 1000]
+		];
+		for (const [status, phase, deadline] of mismatches) {
+			expect(
+				classifyPersistedMatch(makePersistedState({ status, phase, deadline }), T0)
+			).toBe('abandon-persistence');
+		}
+	});
+});
 
 describe('GameEngine pairing and queue', () => {
 	it('pairs two queued players with distinct aliases and opposite roles; a third waits', () => {
@@ -723,6 +863,56 @@ describe('GameEngine scribble privacy and strokes', () => {
 		expect(errorCodesFor(revealStart, roleBId)).toEqual(['not_drawing']);
 	});
 
+	it('rejects a round-1 stroke id reused in round 2 without abandoning the match', () => {
+		const { engine, tokens, roleAId, roleBId } = setupPair();
+		engine.tick(T0 + 3000);
+		expect(
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 'shared' as StrokeId, x: 0.1, y: 0.1 },
+				T0 + 3200
+			)
+		).toEqual([]);
+		expect(
+			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'shared' as StrokeId }, T0 + 3300)
+		).toEqual([]);
+
+		// Round 1 reveal ends at T0+73000, when round 2 scribble starts.
+		engine.tick(T0 + 73000);
+		const round2 = engine.connect(tokens.get(roleAId)!, T0 + 73100).snapshot;
+		expect(round2.match!.phase).toBe('round2_scribble');
+		const round2Scribbler = round2.match!.self.canDraw ? roleAId : roleBId;
+
+		const reused = engine.handle(
+			round2Scribbler,
+			{ type: 'stroke_start', strokeId: 'shared' as StrokeId, x: 0.2, y: 0.2 },
+			T0 + 73200
+		);
+		expectValidMessages(reused);
+		expect(errorCodesFor(reused, round2Scribbler)).toEqual(['bad_message']);
+		expect(snapshotsFor(reused, round2Scribbler)).toEqual([]);
+		expect(snapshotsFor(reused, round2Scribbler === roleAId ? roleBId : roleAId)).toEqual([]);
+
+		const after = engine.connect(tokens.get(round2Scribbler)!, T0 + 73300).snapshot;
+		expect(after.match!.phase).toBe('round2_scribble');
+		expect(after.match!.strokes).toEqual([]);
+
+		expect(
+			engine.handle(
+				round2Scribbler,
+				{ type: 'stroke_start', strokeId: 'fresh' as StrokeId, x: 0.2, y: 0.2 },
+				T0 + 73400
+			)
+		).toEqual([]);
+		expect(
+			engine.handle(
+				round2Scribbler,
+				{ type: 'stroke_end', strokeId: 'fresh' as StrokeId },
+				T0 + 73500
+			)
+		).toEqual([]);
+	});
+
 	it('enforces batch and per-stroke caps with no partial appends', () => {
 		const { engine, tokens, roleAId } = setupPair();
 		engine.tick(T0 + 3000);
@@ -895,6 +1085,50 @@ describe('GameEngine scribble privacy and strokes', () => {
 			now
 		).snapshot;
 		expect(strokeSnap.match!.strokes).toHaveLength(MAX_STROKES_PER_ROUND);
+	});
+
+	it('persists stroke points by append with linear payloads', () => {
+		const repo = new CountingRepository();
+		const { engine, roleAId } = setupPair({ repository: repo });
+		engine.tick(T0 + 3000);
+		expect(
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 'lin1' as StrokeId, x: 0.3, y: 0.3 },
+				T0 + 4000
+			)
+		).toEqual([]);
+		let now = T0 + 4100;
+		for (let batch = 0; batch < 4; batch++) {
+			expect(
+				engine.handle(
+					roleAId,
+					{
+						type: 'stroke_points',
+						strokeId: 'lin1' as StrokeId,
+						points: pointsArray(MAX_BATCH_POINTS)
+					},
+					now
+				)
+			).toEqual([]);
+			now += 100;
+		}
+		expect(
+			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'lin1' as StrokeId }, now)
+		).toEqual([]);
+
+		expect(repo.createStrokeCalls).toBe(1);
+		expect(repo.appendCalls).toBe(4);
+		expect(repo.endCalls).toBe(1);
+		expect(repo.appendPayloadPoints).toEqual([
+			MAX_BATCH_POINTS,
+			MAX_BATCH_POINTS,
+			MAX_BATCH_POINTS,
+			MAX_BATCH_POINTS
+		]);
+		const totalSerialized =
+			repo.appendPayloadPoints.reduce((sum, n) => sum + n, 0) + repo.createStrokeCalls;
+		expect(totalSerialized).toBe(1 + 4 * MAX_BATCH_POINTS);
 	});
 
 	it('keeps scribble strokes private when the match is abandoned during scribble', () => {

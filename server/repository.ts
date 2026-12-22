@@ -1,12 +1,15 @@
 import type { ClipPayload } from '../src/lib/clip';
 import type {
 	ClipId,
+	DrawKind,
 	GamePhase,
 	MatchId,
 	PlayerId,
 	RoundNumber,
 	RoundOutcome,
 	RoundRole,
+	StrokeId,
+	StrokePoint,
 	StrokeView
 } from '../src/lib/protocol';
 
@@ -27,6 +30,9 @@ export interface PersistedMatch {
 	completedAt: number | null;
 	abandonedAt: number | null;
 	abandonedReason: AbandonedReason | null;
+	round1ScribblerId: PlayerId;
+	round1ScribbleRevealed: boolean;
+	round2ScribbleRevealed: boolean;
 }
 
 export interface CreateParticipantRecord {
@@ -48,6 +54,17 @@ export interface PersistedStroke {
 	startedAt: number;
 	updatedAt: number;
 	endedAt: number | null;
+}
+
+export interface NewStroke {
+	matchId: MatchId;
+	strokeId: StrokeId;
+	round: RoundNumber;
+	kind: DrawKind;
+	playerId: PlayerId;
+	firstPoint: StrokePoint;
+	startedAt: number;
+	updatedAt: number;
 }
 
 export interface PersistedLabel {
@@ -119,7 +136,9 @@ export interface GameRepository {
 		roles?: readonly ParticipantRoleRecord[],
 		clip?: PersistedClip
 	): void;
-	saveStroke(stroke: PersistedStroke): void;
+	createStroke(stroke: NewStroke): void;
+	appendStrokePoints(matchId: MatchId, strokeId: StrokeId, points: readonly StrokePoint[], updatedAt: number): void;
+	endStroke(matchId: MatchId, strokeId: StrokeId, endedAt: number): void;
 	saveLabel(label: PersistedLabel): void;
 	saveBet(bet: PersistedBet): void;
 	resolveRound(
@@ -130,6 +149,10 @@ export interface GameRepository {
 	listActiveMatchIds(): MatchId[];
 	findLatestMatchIdByTokenHash(tokenHash: string): MatchId | null;
 	loadMatchState(matchId: MatchId): PersistedMatchState;
+	loadMatchIdentity(matchId: MatchId): {
+		match: PersistedMatch;
+		participants: [PersistedParticipantRecord, PersistedParticipantRecord];
+	} | null;
 	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void;
 	close(): void;
 }

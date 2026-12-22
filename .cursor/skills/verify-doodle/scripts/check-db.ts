@@ -54,6 +54,9 @@ interface MatchRow {
 	completed_at: number | null;
 	abandoned_at: number | null;
 	abandoned_reason: string | null;
+	round1_scribbler_id: string;
+	round1_scribble_revealed: number;
+	round2_scribble_revealed: number;
 }
 
 interface ParticipantRow {
@@ -71,7 +74,6 @@ interface StrokeRow {
 	round: number;
 	kind: 'scribble' | 'finish';
 	player_id: string;
-	points_json: string;
 	started_at: number;
 	updated_at: number;
 	ended_at: number | null;
@@ -186,6 +188,14 @@ export function checkDatabaseEvidence(dbPath: string, statePath: string): string
 		check(match1.abandoned_at === null, 'first match should not be abandoned');
 		check(match1.abandoned_reason === null, 'first match should have no abandoned reason');
 		check(match1.phase_deadline === null, 'first match should have no deadline at complete');
+		check(
+			typeof match1.round1_scribbler_id === 'string' && match1.round1_scribbler_id.length > 0,
+			'first match round1_scribbler_id is missing'
+		);
+		check(
+			match1.round1_scribble_revealed === 1 && match1.round2_scribble_revealed === 1,
+			'first match scribbles should be revealed at complete'
+		);
 
 		const participants1 = db
 			.query('SELECT * FROM participants WHERE match_id = ?')
@@ -221,6 +231,11 @@ export function checkDatabaseEvidence(dbPath: string, statePath: string): string
 				`participant ${context.alias} joined_at does not match match created_at`
 			);
 		}
+
+		check(
+			participants1.some((row) => row.player_id === match1.round1_scribbler_id),
+			'first match round1 scribbler is not a participant'
+		);
 
 		const aliasByContext1 = {
 			a: state.match1.contexts.a.alias,
@@ -334,6 +349,22 @@ export function checkDatabaseEvidence(dbPath: string, statePath: string): string
 		const strokes1 = db
 			.query('SELECT * FROM strokes WHERE match_id = ? ORDER BY round, started_at')
 			.all(state.match1.id) as StrokeRow[];
+		const batchRows = db
+			.query('SELECT stroke_id, points_json FROM stroke_batches WHERE match_id = ? ORDER BY stroke_id, seq')
+			.all(state.match1.id) as Array<{ stroke_id: string; points_json: string }>;
+		const pointsByStroke = new Map<string, unknown[]>();
+		for (const batch of batchRows) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(batch.points_json);
+			} catch {
+				fail(`stroke ${batch.stroke_id} points_json is not valid JSON`);
+			}
+			if (!Array.isArray(parsed)) fail(`stroke ${batch.stroke_id} batch points_json is not an array`);
+			const existing = pointsByStroke.get(batch.stroke_id);
+			if (existing) existing.push(...(parsed as unknown[]));
+			else pointsByStroke.set(batch.stroke_id, [...(parsed as unknown[])]);
+		}
 		for (const round of [1, 2] as const) {
 			const expectedCounts = state.match1.expectedStrokes[`round${round}`];
 			const roundStrokes = strokes1.filter((row) => row.round === round);
@@ -355,12 +386,7 @@ export function checkDatabaseEvidence(dbPath: string, statePath: string): string
 					stroke.player_id === expectedPlayer.player_id,
 					`first match round ${round} ${stroke.kind} stroke player ${stroke.player_id} != ${expectedPlayer.player_id}`
 				);
-				let points: unknown;
-				try {
-					points = JSON.parse(stroke.points_json);
-				} catch {
-					fail(`stroke ${stroke.stroke_id} points_json is not valid JSON`);
-				}
+				const points = pointsByStroke.get(stroke.stroke_id) ?? [];
 				check(Array.isArray(points) && points.length > 0, `stroke ${stroke.stroke_id} has no points`);
 				check(points.length <= 5000, `stroke ${stroke.stroke_id} exceeds per-stroke point limit`);
 				let previousT = -1;

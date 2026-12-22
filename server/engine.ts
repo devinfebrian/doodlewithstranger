@@ -37,8 +37,7 @@ import type {
 	PersistedMatchState,
 	PersistedParticipantRecord,
 	PersistedRoundRecord,
-	PersistedRoundResolution,
-	PersistedStroke
+	PersistedRoundResolution
 } from './repository';
 import {
 	resolveOutcome,
@@ -134,6 +133,31 @@ const NEXT_PHASE: Partial<Record<GamePhase, GamePhase>> = {
 	round2_reveal: 'complete'
 };
 
+export type PersistedMatchVerdict = 'restore' | 'abandon-disconnect' | 'abandon-persistence';
+
+export function classifyPersistedMatch(
+	state: PersistedMatchState,
+	now: number
+): PersistedMatchVerdict {
+	if (!GAME_PHASES.includes(state.match.phase)) return 'abandon-persistence';
+	const terminal = isTerminalPhase(state.match.phase);
+	if (state.match.status === 'complete') {
+		return state.match.phase === 'complete' ? 'restore' : 'abandon-persistence';
+	}
+	if (state.match.status === 'abandoned') {
+		return state.match.phase === 'abandoned' ? 'restore' : 'abandon-persistence';
+	}
+	if (terminal) return 'abandon-persistence';
+	if (NEXT_PHASE[state.match.phase] === undefined) return 'abandon-persistence';
+	if (state.match.phaseDeadline === null) return 'abandon-persistence';
+	if (state.participants.length !== 2) return 'abandon-persistence';
+	const [first, second] = state.participants;
+	if (first.playerId === second.playerId) return 'abandon-persistence';
+	if (first.role === second.role) return 'abandon-persistence';
+	if (state.match.phaseDeadline <= now) return 'abandon-disconnect';
+	return 'restore';
+}
+
 interface PlayerState {
 	id: PlayerId;
 	tokenHash: string;
@@ -170,6 +194,7 @@ interface MatchState {
 	round1ScribblerId: PlayerId;
 	round1Strokes: StrokeView[];
 	round2Strokes: StrokeView[];
+	roundPointCounts: [number, number];
 	scribbleRevealed: [boolean, boolean];
 	strokeMeta: Map<StrokeId, StrokeMeta>;
 	activeStroke: StrokeView | null;
@@ -183,7 +208,9 @@ interface MatchState {
 const NOOP_REPOSITORY: GameRepository = {
 	createMatch() {},
 	saveMatch() {},
-	saveStroke() {},
+	createStroke() {},
+	appendStrokePoints() {},
+	endStroke() {},
 	saveLabel() {},
 	saveBet() {},
 	resolveRound() {},
@@ -195,6 +222,9 @@ const NOOP_REPOSITORY: GameRepository = {
 	},
 	loadMatchState() {
 		throw new Error('No persisted match');
+	},
+	loadMatchIdentity() {
+		return null;
 	},
 	abandonMatchById() {},
 	close() {}
@@ -223,10 +253,8 @@ function roundCoordinate(value: number): number {
 	return Math.round(value * 10000) / 10000;
 }
 
-function roundPointCount(strokes: readonly StrokeView[]): number {
-	let total = 0;
-	for (const stroke of strokes) total += stroke.points.length;
-	return total;
+function roundPointCount(match: MatchState): number {
+	return match.roundPointCounts[match.round - 1];
 }
 
 function restoredSubmission(record: PersistedLabel | PersistedBet | null): SubmissionState | null {
@@ -428,28 +456,97 @@ export class GameEngine {
 	recover(now: number): void {
 		const ids = this.repository.listActiveMatchIds();
 		for (const id of ids) {
-			try {
-				const state = this.repository.loadMatchState(id);
-				if (!this.isRecoverableActiveState(state)) {
-					this.persistAbandonedState(state, now, 'persistence');
-					continue;
-				}
-				if (state.match.phaseDeadline !== null && state.match.phaseDeadline <= now) {
-					this.closeOpenStrokes(state);
-					this.persistAbandonedState(state, now, 'disconnect');
-					continue;
-				}
-				this.closeOpenStrokes(state);
-				this.restoreMatchState(state, now);
-			} catch {
-				try {
-					this.repository.abandonMatchById(id, now, 'persistence');
-				} catch {
-					// Best-effort recovery abandonment; never let one match block the rest.
-				}
-			}
+			this.applyPersistedMatch(id, now, false);
 		}
 		this.advance(now, []);
+	}
+
+	private applyPersistedMatch(
+		id: MatchId,
+		now: number,
+		restoreDeadIntoMemory: boolean,
+		tokenHash?: string
+	): void {
+		let state: PersistedMatchState;
+		try {
+			state = this.repository.loadMatchState(id);
+		} catch {
+			try {
+				this.repository.abandonMatchById(id, now, 'persistence');
+			} catch {
+				// Best-effort abandonment; never let one match block the rest.
+			}
+			if (!restoreDeadIntoMemory || tokenHash === undefined) return;
+			let identity: ReturnType<GameRepository['loadMatchIdentity']>;
+			try {
+				identity = this.repository.loadMatchIdentity(id);
+			} catch {
+				return;
+			}
+			if (!identity) return;
+			state = {
+				match: this.abandonedMatch(identity.match, now, 'persistence'),
+				participants: identity.participants,
+				strokes: [],
+				rounds: [
+					{
+						round: 1,
+						category: identity.match.round1Category,
+						label: null,
+						bet: null,
+						resolution: null
+					},
+					{
+						round: 2,
+						category: identity.match.round2Category,
+						label: null,
+						bet: null,
+						resolution: null
+					}
+				],
+				clipId: null
+			};
+			try {
+				this.restoreMatchState(state, now, tokenHash);
+			} catch {
+				// Unreadable identity behaves as no match.
+			}
+			return;
+		}
+		const verdict = classifyPersistedMatch(state, now);
+		if (verdict === 'abandon-persistence') {
+			try {
+				this.repository.abandonMatchById(id, now, 'persistence');
+			} catch {
+				// Still report abandoned when the caller restores dead matches.
+			}
+			if (!restoreDeadIntoMemory) return;
+			state = { ...state, match: this.abandonedMatch(state.match, now, 'persistence') };
+		} else if (verdict === 'abandon-disconnect') {
+			try {
+				this.closeOpenStrokes(state);
+			} catch {
+				// Still report abandoned when the caller restores dead matches.
+			}
+			try {
+				this.persistAbandonedState(state, now, 'disconnect');
+			} catch {
+				// Best-effort persistence of the sweep.
+			}
+			if (!restoreDeadIntoMemory) return;
+			state = { ...state, match: this.abandonedMatch(state.match, now, 'disconnect') };
+		} else {
+			try {
+				this.closeOpenStrokes(state);
+			} catch {
+				// Open strokes stay flagged by their persisted endedAt; restore proceeds.
+			}
+		}
+		try {
+			this.restoreMatchState(state, now, tokenHash);
+		} catch {
+			// Unreadable restored state behaves as no match.
+		}
 	}
 
 	nextDeadline(): number | null {
@@ -527,13 +624,13 @@ export class GameEngine {
 		}
 
 		const strokes = roundStrokes(match);
-		if (strokes.some((stroke) => stroke.id === strokeId)) {
+		if (match.strokeMeta.has(strokeId)) {
 			this.pushError(player.id, 'bad_message', 'Stroke id already used', effects);
 			return;
 		}
 		if (
 			strokes.length >= MAX_STROKES_PER_ROUND ||
-			roundPointCount(strokes) >= MAX_POINTS_PER_ROUND
+			roundPointCount(match) >= MAX_POINTS_PER_ROUND
 		) {
 			this.pushError(player.id, 'limit_exceeded', 'Stroke limit exceeded', effects);
 			return;
@@ -563,18 +660,24 @@ export class GameEngine {
 			updatedAt: now,
 			endedAt: null
 		};
-		const persisted: PersistedStroke = {
-			matchId: match.id,
-			stroke: cloneStroke(stroke),
-			playerId: player.id,
-			startedAt: meta.startedAt,
-			updatedAt: meta.updatedAt,
-			endedAt: meta.endedAt
-		};
-		if (!this.persistOrAbandon(match, now, effects, () => this.repository.saveStroke(persisted))) {
+		if (
+			!this.persistOrAbandon(match, now, effects, () =>
+				this.repository.createStroke({
+					matchId: match.id,
+					strokeId,
+					round: match.round,
+					kind,
+					playerId: player.id,
+					firstPoint: clonePoint(point),
+					startedAt: meta.startedAt,
+					updatedAt: meta.updatedAt
+				})
+			)
+		) {
 			return;
 		}
 		strokes.push(stroke);
+		match.roundPointCounts[match.round - 1]++;
 		match.strokeMeta.set(strokeId, meta);
 		match.activeStroke = stroke;
 		this.revision++;
@@ -613,11 +716,10 @@ export class GameEngine {
 			return;
 		}
 
-		const strokes = roundStrokes(match);
 		if (
 			rawPoints.length > MAX_BATCH_POINTS ||
 			active.points.length + rawPoints.length > MAX_POINTS_PER_STROKE ||
-			roundPointCount(strokes) + rawPoints.length > MAX_POINTS_PER_ROUND
+			roundPointCount(match) + rawPoints.length > MAX_POINTS_PER_ROUND
 		) {
 			this.pushError(player.id, 'limit_exceeded', 'Point limit exceeded', effects);
 			return;
@@ -634,24 +736,15 @@ export class GameEngine {
 			this.failPersistence(match, now, effects);
 			return;
 		}
-		const candidate: StrokeView = {
-			id: active.id,
-			round: active.round,
-			kind: active.kind,
-			points: [...active.points.map(clonePoint), ...points.map(clonePoint)]
-		};
-		const persisted: PersistedStroke = {
-			matchId: match.id,
-			stroke: candidate,
-			playerId: meta.playerId,
-			startedAt: meta.startedAt,
-			updatedAt: now,
-			endedAt: null
-		};
-		if (!this.persistOrAbandon(match, now, effects, () => this.repository.saveStroke(persisted))) {
+		if (
+			!this.persistOrAbandon(match, now, effects, () =>
+				this.repository.appendStrokePoints(match.id, active.id, points, now)
+			)
+		) {
 			return;
 		}
 		active.points.push(...points);
+		match.roundPointCounts[match.round - 1] += points.length;
 		meta.updatedAt = now;
 		match.updatedAt = now;
 		this.revision++;
@@ -688,15 +781,11 @@ export class GameEngine {
 			this.failPersistence(match, now, effects);
 			return;
 		}
-		const persisted: PersistedStroke = {
-			matchId: match.id,
-			stroke: cloneStroke(active),
-			playerId: meta.playerId,
-			startedAt: meta.startedAt,
-			updatedAt: now,
-			endedAt: now
-		};
-		if (!this.persistOrAbandon(match, now, effects, () => this.repository.saveStroke(persisted))) {
+		if (
+			!this.persistOrAbandon(match, now, effects, () =>
+				this.repository.endStroke(match.id, strokeId, now)
+			)
+		) {
 			return;
 		}
 		meta.updatedAt = now;
@@ -842,6 +931,7 @@ export class GameEngine {
 				round1ScribblerId: roleAId,
 				round1Strokes: [],
 				round2Strokes: [],
+				roundPointCounts: [0, 0],
 				scribbleRevealed: [false, false],
 				strokeMeta: new Map(),
 				activeStroke: null,
@@ -1080,16 +1170,8 @@ export class GameEngine {
 			match.activeStroke = null;
 			return true;
 		}
-		const persisted: PersistedStroke = {
-			matchId: match.id,
-			stroke: cloneStroke(active),
-			playerId: meta.playerId,
-			startedAt: meta.startedAt,
-			updatedAt: at,
-			endedAt: at
-		};
 		const ok = this.persistOrAbandon(match, now, effects, () =>
-			this.repository.saveStroke(persisted)
+			this.repository.endStroke(match.id, active.id, at)
 		);
 		if (ok) {
 			meta.updatedAt = at;
@@ -1155,7 +1237,10 @@ export class GameEngine {
 			updatedAt: match.updatedAt,
 			completedAt: match.completedAt,
 			abandonedAt: match.abandonedAt,
-			abandonedReason: match.abandonedReason
+			abandonedReason: match.abandonedReason,
+			round1ScribblerId: match.round1ScribblerId,
+			round1ScribbleRevealed: match.scribbleRevealed[0],
+			round2ScribbleRevealed: match.scribbleRevealed[1]
 		};
 	}
 
@@ -1280,49 +1365,7 @@ export class GameEngine {
 			return;
 		}
 		if (matchId === null) return;
-
-		let stored: PersistedMatchState;
-		try {
-			stored = this.repository.loadMatchState(matchId);
-		} catch {
-			try {
-				this.repository.abandonMatchById(matchId, now, 'persistence');
-			} catch {
-				// Best-effort abandonment of a corrupt latest match.
-			}
-			return;
-		}
-
-		if (stored.match.status === 'active' && !this.isRecoverableActiveState(stored)) {
-			try {
-				this.repository.abandonMatchById(matchId, now, 'persistence');
-			} catch {
-				// Still report the match as abandoned in memory.
-			}
-			stored = { ...stored, match: this.abandonedMatch(stored.match, now, 'persistence') };
-		} else if (
-			stored.match.status === 'active' &&
-			stored.match.phaseDeadline !== null &&
-			stored.match.phaseDeadline <= now
-		) {
-			try {
-				this.closeOpenStrokes(stored);
-			} catch {
-				// Still report the match as abandoned in memory.
-			}
-			try {
-				this.persistAbandonedState(stored, now, 'disconnect');
-			} catch {
-				// Best-effort persistence of the lazy sweep.
-			}
-			stored = { ...stored, match: this.abandonedMatch(stored.match, now, 'disconnect') };
-		}
-
-		try {
-			this.restoreMatchState(stored, now, tokenHash);
-		} catch {
-			// Unreadable stored state behaves as no match.
-		}
+		this.applyPersistedMatch(matchId, now, true, tokenHash);
 	}
 
 	private restoreMatchState(
@@ -1330,15 +1373,8 @@ export class GameEngine {
 		now: number,
 		suppliedTokenHash?: string
 	): MatchState {
-		const distinct = state.participants.filter(
-			(participant, index, all) =>
-				all.findIndex((other) => other.playerId === participant.playerId) === index
-		);
-		const participantA =
-			state.participants.find((participant) => participant.role === 'A') ?? distinct[0];
-		const participantB =
-			state.participants.find((participant) => participant.role === 'B' && participant.playerId !== participantA?.playerId) ??
-			distinct.find((participant) => participant.playerId !== participantA?.playerId);
+		const participantA = state.participants.find((participant) => participant.role === 'A');
+		const participantB = state.participants.find((participant) => participant.role === 'B');
 		if (!participantA || !participantB || participantA.playerId === participantB.playerId) {
 			throw new Error('Invalid match participants');
 		}
@@ -1370,11 +1406,13 @@ export class GameEngine {
 
 		const round1Strokes: StrokeView[] = [];
 		const round2Strokes: StrokeView[] = [];
+		const roundPointCounts: [number, number] = [0, 0];
 		const strokeMeta = new Map<StrokeId, StrokeMeta>();
 		for (const persisted of state.strokes) {
 			const stroke = cloneStroke(persisted.stroke);
 			if (stroke.round === 1) round1Strokes.push(stroke);
 			else round2Strokes.push(stroke);
+			roundPointCounts[stroke.round - 1] += stroke.points.length;
 			strokeMeta.set(stroke.id, {
 				playerId: persisted.playerId,
 				startedAt: persisted.startedAt,
@@ -1398,24 +1436,10 @@ export class GameEngine {
 			};
 		};
 
-		const scribbleRevealedFor = (round: RoundNumber): boolean => {
-			const record = round === 1 ? round1 : round2;
-			if (record.label !== null || record.bet !== null || record.resolution !== null) return true;
-			if (state.strokes.some((stroke) => stroke.stroke.round === round && stroke.stroke.kind === 'finish')) {
-				return true;
-			}
-			if (round === 1) {
-				return [
-					'round1_draw',
-					'round1_reveal',
-					'round2_scribble',
-					'round2_draw',
-					'round2_reveal',
-					'complete'
-				].includes(state.match.phase);
-			}
-			return ['round2_draw', 'round2_reveal', 'complete'].includes(state.match.phase);
-		};
+		const scribbleRevealed: [boolean, boolean] = [
+			state.match.round1ScribbleRevealed,
+			state.match.round2ScribbleRevealed
+		];
 
 		const match: MatchState = {
 			id: state.match.id,
@@ -1439,10 +1463,11 @@ export class GameEngine {
 			updatedAt: state.match.updatedAt,
 			completedAt: state.match.completedAt,
 			abandonedAt: state.match.abandonedAt,
-			round1ScribblerId: state.match.round === 1 ? participantA.playerId : participantB.playerId,
+			round1ScribblerId: state.match.round1ScribblerId,
 			round1Strokes,
 			round2Strokes,
-			scribbleRevealed: [scribbleRevealedFor(1), scribbleRevealedFor(2)],
+			roundPointCounts,
+			scribbleRevealed,
 			strokeMeta,
 			activeStroke: null,
 			labels: [restoredSubmission(round1.label), restoredSubmission(round2.label)],
@@ -1488,24 +1513,10 @@ export class GameEngine {
 		};
 	}
 
-	private isRecoverableActiveState(state: PersistedMatchState): boolean {
-		if (state.match.status !== 'active') return false;
-		if (!GAME_PHASES.includes(state.match.phase)) return false;
-		if (isTerminalPhase(state.match.phase)) return false;
-		if (NEXT_PHASE[state.match.phase] === undefined) return false;
-		if (state.match.phaseDeadline === null) return false;
-		if (state.participants.length !== 2) return false;
-		const roles = state.participants.map((participant) => participant.role);
-		if (roles[0] === roles[1]) return false;
-		if (!roles.includes('A') || !roles.includes('B')) return false;
-		return state.participants[0].playerId !== state.participants[1].playerId;
-	}
-
 	private closeOpenStrokes(state: PersistedMatchState): void {
 		for (const persisted of state.strokes) {
 			if (persisted.endedAt !== null) continue;
-			const closed: PersistedStroke = { ...persisted, endedAt: persisted.updatedAt };
-			this.repository.saveStroke(closed);
+			this.repository.endStroke(persisted.matchId, persisted.stroke.id, persisted.updatedAt);
 			persisted.endedAt = persisted.updatedAt;
 		}
 	}

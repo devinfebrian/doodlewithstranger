@@ -1,9 +1,12 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import * as v from 'valibot';
 import { parseClipPayload, type ClipPayload } from '../src/lib/clip';
 import {
 	GAME_PHASES,
+	MAX_POINTS_PER_STROKE,
+	StrokePointSchema,
 	isClipId,
 	type ClipId,
 	type DrawKind,
@@ -21,6 +24,7 @@ import type {
 	CreateParticipantRecord,
 	GameRepository,
 	MatchStatus,
+	NewStroke,
 	ParticipantRoleRecord,
 	PersistedBet,
 	PersistedClip,
@@ -49,7 +53,10 @@ CREATE TABLE IF NOT EXISTS matches (
 	updated_at INTEGER NOT NULL,
 	completed_at INTEGER,
 	abandoned_at INTEGER,
-	abandoned_reason TEXT CHECK (abandoned_reason IN ('disconnect', 'persistence'))
+	abandoned_reason TEXT CHECK (abandoned_reason IN ('disconnect', 'persistence')),
+	round1_scribbler_id TEXT NOT NULL,
+	round1_scribble_revealed INTEGER NOT NULL CHECK (round1_scribble_revealed IN (0, 1)),
+	round2_scribble_revealed INTEGER NOT NULL CHECK (round2_scribble_revealed IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS participants (
@@ -68,12 +75,20 @@ CREATE TABLE IF NOT EXISTS strokes (
 	round INTEGER NOT NULL CHECK (round IN (1, 2)),
 	kind TEXT NOT NULL CHECK (kind IN ('scribble', 'finish')),
 	player_id TEXT NOT NULL,
-	points_json TEXT NOT NULL,
 	started_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	ended_at INTEGER,
 	PRIMARY KEY (match_id, stroke_id),
 	FOREIGN KEY (match_id, player_id) REFERENCES participants(match_id, player_id)
+);
+
+CREATE TABLE IF NOT EXISTS stroke_batches (
+	match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+	stroke_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	points_json TEXT NOT NULL,
+	PRIMARY KEY (match_id, stroke_id, seq),
+	FOREIGN KEY (match_id, stroke_id) REFERENCES strokes(match_id, stroke_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS round_results (
@@ -133,6 +148,19 @@ export class SqliteGameRepository implements GameRepository {
 		this.db.run('PRAGMA foreign_keys = ON');
 		this.db.run('PRAGMA busy_timeout = 5000');
 		this.db.exec(SCHEMA);
+		const columns = this.db.query('PRAGMA table_info(matches)').all() as Array<{ name: string }>;
+		const names = new Set(columns.map((column) => column.name));
+		for (const required of [
+			'round1_scribbler_id',
+			'round1_scribble_revealed',
+			'round2_scribble_revealed'
+		]) {
+			if (!names.has(required)) {
+				throw new Error(
+					'Legacy doodle database schema: matches table is missing restore-fact columns. Delete the database file and restart.'
+				);
+			}
+		}
 	}
 
 	createMatch(match: PersistedMatch, participants: readonly CreateParticipantRecord[]): void {
@@ -142,8 +170,9 @@ export class SqliteGameRepository implements GameRepository {
 				`INSERT INTO matches (
 					id, status, phase, round, round1_category, round2_category,
 					phase_started_at, phase_deadline, created_at, updated_at,
-					completed_at, abandoned_at, abandoned_reason
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					completed_at, abandoned_at, abandoned_reason,
+					round1_scribbler_id, round1_scribble_revealed, round2_scribble_revealed
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					match.id,
 					match.status,
@@ -157,7 +186,10 @@ export class SqliteGameRepository implements GameRepository {
 					match.updatedAt,
 					match.completedAt,
 					match.abandonedAt,
-					match.abandonedReason
+					match.abandonedReason,
+					match.round1ScribblerId,
+					match.round1ScribbleRevealed ? 1 : 0,
+					match.round2ScribbleRevealed ? 1 : 0
 				]
 			);
 			for (const participant of participants) {
@@ -194,32 +226,57 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	saveStroke(stroke: PersistedStroke): void {
+	createStroke(stroke: NewStroke): void {
 		this.transaction(() => {
 			this.run(
 				`INSERT INTO strokes (
-					match_id, stroke_id, round, kind, player_id, points_json,
+					match_id, stroke_id, round, kind, player_id,
 					started_at, updated_at, ended_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(match_id, stroke_id) DO UPDATE SET
-					round = excluded.round,
-					kind = excluded.kind,
-					player_id = excluded.player_id,
-					points_json = excluded.points_json,
-					started_at = excluded.started_at,
-					updated_at = excluded.updated_at,
-					ended_at = excluded.ended_at`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
 				[
 					stroke.matchId,
-					stroke.stroke.id,
-					stroke.stroke.round,
-					stroke.stroke.kind,
+					stroke.strokeId,
+					stroke.round,
+					stroke.kind,
 					stroke.playerId,
-					JSON.stringify(stroke.stroke.points),
 					stroke.startedAt,
-					stroke.updatedAt,
-					stroke.endedAt
+					stroke.updatedAt
 				]
+			);
+			this.run(
+				'INSERT INTO stroke_batches (match_id, stroke_id, seq, points_json) VALUES (?, ?, 0, ?)',
+				[stroke.matchId, stroke.strokeId, JSON.stringify([stroke.firstPoint])]
+			);
+		});
+	}
+
+	appendStrokePoints(
+		matchId: MatchId,
+		strokeId: StrokeId,
+		points: readonly StrokePoint[],
+		updatedAt: number
+	): void {
+		this.transaction(() => {
+			const row = this.db
+				.query('SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq FROM stroke_batches WHERE match_id = ? AND stroke_id = ?')
+				.get(matchId, strokeId) as { next_seq: number };
+			this.run(
+				'INSERT INTO stroke_batches (match_id, stroke_id, seq, points_json) VALUES (?, ?, ?, ?)',
+				[matchId, strokeId, row.next_seq, JSON.stringify(points)]
+			);
+			this.run('UPDATE strokes SET updated_at = ? WHERE match_id = ? AND stroke_id = ?', [
+				updatedAt,
+				matchId,
+				strokeId
+			]);
+		});
+	}
+
+	endStroke(matchId: MatchId, strokeId: StrokeId, endedAt: number): void {
+		this.transaction(() => {
+			this.run(
+				'UPDATE strokes SET updated_at = ?, ended_at = ? WHERE match_id = ? AND stroke_id = ?',
+				[endedAt, endedAt, matchId, strokeId]
 			);
 		});
 	}
@@ -337,6 +394,74 @@ export class SqliteGameRepository implements GameRepository {
 		return row ? (row.id as MatchId) : null;
 	}
 
+	loadMatchIdentity(matchId: MatchId): {
+		match: PersistedMatch;
+		participants: [PersistedParticipantRecord, PersistedParticipantRecord];
+	} | null {
+		const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
+			| MatchRow
+			| null;
+		if (!matchRow) return null;
+		if (!GAME_PHASES.includes(matchRow.phase as GamePhase)) {
+			throw new Error('Invalid persisted phase');
+		}
+		if (
+			matchRow.status !== 'active' &&
+			matchRow.status !== 'complete' &&
+			matchRow.status !== 'abandoned'
+		) {
+			throw new Error('Invalid persisted match status');
+		}
+		if (matchRow.round !== 1 && matchRow.round !== 2) {
+			throw new Error('Invalid persisted round');
+		}
+		if (
+			(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
+			(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
+		) {
+			throw new Error('Invalid persisted scribble revealed flags');
+		}
+		const participantRows = this.db
+			.query(
+				`SELECT player_id, alias, role, token_hash
+				 FROM participants WHERE match_id = ? ORDER BY role ASC`
+			)
+			.all(matchId) as ParticipantRow[];
+		if (participantRows.length !== 2) {
+			throw new Error('A match needs exactly two participants');
+		}
+		const participants = participantRows.map(
+			(row): PersistedParticipantRecord => ({
+				playerId: row.player_id as PlayerId,
+				alias: row.alias,
+				role: row.role as RoundRole,
+				tokenHash: row.token_hash
+			})
+		) as [PersistedParticipantRecord, PersistedParticipantRecord];
+		if (!participants.some((participant) => participant.playerId === (matchRow.round1_scribbler_id as PlayerId))) {
+			throw new Error('Persisted round-1 scribbler is not a participant');
+		}
+		const match: PersistedMatch = {
+			id: matchRow.id as MatchId,
+			status: matchRow.status as MatchStatus,
+			phase: matchRow.phase as GamePhase,
+			round: matchRow.round as RoundNumber,
+			round1Category: matchRow.round1_category,
+			round2Category: matchRow.round2_category,
+			phaseStartedAt: matchRow.phase_started_at,
+			phaseDeadline: matchRow.phase_deadline,
+			createdAt: matchRow.created_at,
+			updatedAt: matchRow.updated_at,
+			completedAt: matchRow.completed_at,
+			abandonedAt: matchRow.abandoned_at,
+			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
+			round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
+			round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
+			round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
+		};
+		return { match, participants };
+	}
+
 	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void {
 		this.run(
 			`UPDATE matches SET
@@ -382,8 +507,17 @@ export class SqliteGameRepository implements GameRepository {
 			updatedAt: matchRow.updated_at,
 			completedAt: matchRow.completed_at,
 			abandonedAt: matchRow.abandoned_at,
-			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null
+			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
+			round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
+			round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
+			round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
 		};
+		if (
+			(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
+			(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
+		) {
+			throw new Error('Invalid persisted scribble revealed flags');
+		}
 
 		const participantRows = this.db
 			.query(
@@ -402,23 +536,53 @@ export class SqliteGameRepository implements GameRepository {
 				tokenHash: row.token_hash
 			})
 		) as [PersistedParticipantRecord, PersistedParticipantRecord];
+		if (!participants.some((participant) => participant.playerId === match.round1ScribblerId)) {
+			throw new Error('Persisted round-1 scribbler is not a participant');
+		}
 
 		const strokeRows = this.db
 			.query(
-				`SELECT stroke_id, round, kind, player_id, points_json, started_at, updated_at, ended_at
+				`SELECT stroke_id, round, kind, player_id, started_at, updated_at, ended_at
 				 FROM strokes WHERE match_id = ? ORDER BY round ASC, started_at ASC, rowid ASC`
 			)
 			.all(matchId) as StrokeRow[];
+		const batchRows = this.db
+			.query(
+				`SELECT stroke_id, points_json FROM stroke_batches
+				 WHERE match_id = ? ORDER BY stroke_id ASC, seq ASC`
+			)
+			.all(matchId) as Array<{ stroke_id: string; points_json: string }>;
+		const pointsByStroke = new Map<string, StrokePoint[]>();
+		for (const batch of batchRows) {
+			const points: unknown = JSON.parse(batch.points_json);
+			if (!Array.isArray(points) || points.length === 0) {
+				throw new Error('Invalid stroke points');
+			}
+			const validated: StrokePoint[] = [];
+			for (const point of points) {
+				const parsed = v.safeParse(StrokePointSchema, point);
+				if (!parsed.success) throw new Error('Invalid stroke point');
+				validated.push(parsed.output);
+			}
+			const existing = pointsByStroke.get(batch.stroke_id);
+			if (existing) {
+				existing.push(...validated);
+				if (existing.length > MAX_POINTS_PER_STROKE) throw new Error('Stroke point limit exceeded');
+			} else {
+				if (validated.length > MAX_POINTS_PER_STROKE) throw new Error('Stroke point limit exceeded');
+				pointsByStroke.set(batch.stroke_id, validated);
+			}
+		}
 		const strokes: PersistedStroke[] = strokeRows.map((row) => {
-			const points: unknown = JSON.parse(row.points_json);
-			if (!Array.isArray(points)) throw new Error('Invalid stroke points');
+			const points = pointsByStroke.get(row.stroke_id);
+			if (!points) throw new Error('Stroke has no point batches');
 			return {
 				matchId,
 				stroke: {
 					id: row.stroke_id as StrokeId,
 					round: row.round as RoundNumber,
 					kind: row.kind as DrawKind,
-					points: points as StrokePoint[]
+					points
 				},
 				playerId: row.player_id as PlayerId,
 				startedAt: row.started_at,
@@ -519,7 +683,8 @@ export class SqliteGameRepository implements GameRepository {
 				`UPDATE matches SET
 					status = ?, phase = ?, round = ?, round1_category = ?, round2_category = ?,
 					phase_started_at = ?, phase_deadline = ?, updated_at = ?,
-					completed_at = ?, abandoned_at = ?, abandoned_reason = ?
+					completed_at = ?, abandoned_at = ?, abandoned_reason = ?,
+					round1_scribbler_id = ?, round1_scribble_revealed = ?, round2_scribble_revealed = ?
 				 WHERE id = ?`
 			)
 			.run(
@@ -534,6 +699,9 @@ export class SqliteGameRepository implements GameRepository {
 				match.completedAt,
 				match.abandonedAt,
 				match.abandonedReason,
+				match.round1ScribblerId,
+				match.round1ScribbleRevealed ? 1 : 0,
+				match.round2ScribbleRevealed ? 1 : 0,
 				match.id
 			);
 		if (result.changes !== 1) throw new Error('Match row not found');
@@ -579,6 +747,9 @@ interface MatchRow {
 	completed_at: number | null;
 	abandoned_at: number | null;
 	abandoned_reason: string | null;
+	round1_scribbler_id: string;
+	round1_scribble_revealed: number;
+	round2_scribble_revealed: number;
 }
 
 interface ParticipantRow {
@@ -593,7 +764,6 @@ interface StrokeRow {
 	round: number;
 	kind: string;
 	player_id: string;
-	points_json: string;
 	started_at: number;
 	updated_at: number;
 	ended_at: number | null;

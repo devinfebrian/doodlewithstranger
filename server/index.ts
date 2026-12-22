@@ -12,7 +12,7 @@ import { openGameRepository, resolveDatabasePath } from './db';
 import { GameEngine, type Effect } from './engine';
 
 const HELLO_TIMEOUT_MS = 5000;
-const DEFAULT_PORT = 8787;
+const DEFAULT_PORT = 8788;
 const DEFAULT_HOST = '127.0.0.1';
 
 interface SocketState {

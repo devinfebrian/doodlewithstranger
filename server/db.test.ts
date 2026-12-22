@@ -216,9 +216,19 @@ class FlakyRepository implements GameRepository {
 		this.inner.saveMatch(...args);
 	}
 
-	saveStroke(...args: Parameters<GameRepository['saveStroke']>): void {
-		this.guard('saveStroke');
-		this.inner.saveStroke(...args);
+	createStroke(...args: Parameters<GameRepository['createStroke']>): void {
+		this.guard('createStroke');
+		this.inner.createStroke(...args);
+	}
+
+	appendStrokePoints(...args: Parameters<GameRepository['appendStrokePoints']>): void {
+		this.guard('appendStrokePoints');
+		this.inner.appendStrokePoints(...args);
+	}
+
+	endStroke(...args: Parameters<GameRepository['endStroke']>): void {
+		this.guard('endStroke');
+		this.inner.endStroke(...args);
 	}
 
 	saveLabel(...args: Parameters<GameRepository['saveLabel']>): void {
@@ -244,6 +254,11 @@ class FlakyRepository implements GameRepository {
 	loadMatchState(matchId: PersistedMatchState['match']['id']): PersistedMatchState {
 		this.guard('loadMatchState');
 		return this.inner.loadMatchState(matchId);
+	}
+
+	loadMatchIdentity(matchId: PersistedMatchState['match']['id']) {
+		this.guard('loadMatchIdentity');
+		return this.inner.loadMatchIdentity(matchId);
 	}
 
 	abandonMatchById(
@@ -299,13 +314,15 @@ describe('SQLite persistence integration', () => {
 			}
 
 			expect(() =>
-				temp.repository.saveStroke({
+				temp.repository.createStroke({
 					matchId: game.matchId,
-					stroke: { id: 'bad' as never, round: 1, kind: 'scribble', points: [] },
+					strokeId: 'bad' as never,
+					round: 1,
+					kind: 'scribble',
 					playerId: 'ghost' as PlayerId,
+					firstPoint: { x: 0.5, y: 0.5, t: 0 },
 					startedAt: T0,
-					updatedAt: T0,
-					endedAt: null
+					updatedAt: T0
 				})
 			).toThrow();
 		} finally {
@@ -378,7 +395,14 @@ describe('SQLite persistence integration', () => {
 				updated_at: T0 + 190,
 				ended_at: T0 + 190
 			});
-			expect(JSON.parse(scribbleStroke.points_json as string)).toEqual([
+			const scribblePoints = (
+				db
+					.query(
+						'SELECT points_json FROM stroke_batches WHERE match_id = ? AND stroke_id = ? ORDER BY seq ASC'
+					)
+					.all(matchId, 's1') as Array<{ points_json: string }>
+			).flatMap((batch) => JSON.parse(batch.points_json) as unknown[]);
+			expect(scribblePoints).toEqual([
 				{ x: 0.1235, y: 0.9877, t: 10 },
 				{ x: 0.3, y: 0.4, t: 50 }
 			]);
@@ -748,27 +772,40 @@ describe('SQLite persistence integration', () => {
 				T0 + 450
 			);
 			const activeBefore = db
-				.query('SELECT ended_at, points_json FROM strokes WHERE match_id = ? AND stroke_id = ?')
-				.get(matchId, 'f1') as { ended_at: number | null; points_json: string };
+				.query('SELECT ended_at FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(matchId, 'f1') as { ended_at: number | null };
 			expect(activeBefore.ended_at).toBeNull();
-			expect(JSON.parse(activeBefore.points_json)).toHaveLength(2);
+			const activePoints = (
+				db
+					.query(
+						'SELECT points_json FROM stroke_batches WHERE match_id = ? AND stroke_id = ? ORDER BY seq ASC'
+					)
+					.all(matchId, 'f1') as Array<{ points_json: string }>
+			).flatMap((batch) => JSON.parse(batch.points_json) as unknown[]);
+			expect(activePoints).toHaveLength(2);
 
 			const disconnectEffects = engine.disconnect(roleBId, T0 + 500);
 			expectValidEffects(disconnectEffects);
 			const flushed = db
-				.query('SELECT started_at, updated_at, ended_at, points_json FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.query('SELECT started_at, updated_at, ended_at FROM strokes WHERE match_id = ? AND stroke_id = ?')
 				.get(matchId, 'f1') as {
 				started_at: number;
 				updated_at: number;
 				ended_at: number | null;
-				points_json: string;
 			};
 			expect(flushed).toMatchObject({
 				started_at: T0 + 400,
 				updated_at: T0 + 500,
 				ended_at: T0 + 500
 			});
-			expect(JSON.parse(flushed.points_json)).toHaveLength(2);
+			const flushedPoints = (
+				db
+					.query(
+						'SELECT points_json FROM stroke_batches WHERE match_id = ? AND stroke_id = ? ORDER BY seq ASC'
+					)
+					.all(matchId, 'f1') as Array<{ points_json: string }>
+			).flatMap((batch) => JSON.parse(batch.points_json) as unknown[]);
+			expect(flushedPoints).toHaveLength(2);
 			expect(engine.nextDeadline()).toBe(T0 + 600);
 
 			const reconnect = engine.connect(tokens.get(roleBId)!, T0 + 700);
@@ -875,10 +912,17 @@ describe('SQLite persistence integration', () => {
 				resolved_at: T0 + 600
 			});
 			const stroke = db
-				.query('SELECT points_json, ended_at FROM strokes WHERE match_id = ? AND stroke_id = ?')
-				.get(oldMatchId, 'f1') as { points_json: string; ended_at: number | null };
+				.query('SELECT ended_at FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.get(oldMatchId, 'f1') as { ended_at: number | null };
 			expect(stroke.ended_at).toBe(T0 + 450);
-			expect(JSON.parse(stroke.points_json)).toHaveLength(2);
+			const strokePoints = (
+				db
+					.query(
+						'SELECT points_json FROM stroke_batches WHERE match_id = ? AND stroke_id = ? ORDER BY seq ASC'
+					)
+					.all(oldMatchId, 'f1') as Array<{ points_json: string }>
+			).flatMap((batch) => JSON.parse(batch.points_json) as unknown[]);
+			expect(strokePoints).toHaveLength(2);
 
 			const requeueA = engine.handle(roleAId, { type: 'queue_join' }, T0 + 1500);
 			expectValidEffects(requeueA);
@@ -953,19 +997,25 @@ describe('SQLite persistence integration', () => {
 				resolved_at: null
 			});
 			const stroke = db
-				.query('SELECT started_at, updated_at, ended_at, points_json FROM strokes WHERE match_id = ? AND stroke_id = ?')
+				.query('SELECT started_at, updated_at, ended_at FROM strokes WHERE match_id = ? AND stroke_id = ?')
 				.get(matchId, 'f1') as {
 				started_at: number;
 				updated_at: number;
 				ended_at: number | null;
-				points_json: string;
 			};
 			expect(stroke).toMatchObject({
 				started_at: T0 + 400,
 				updated_at: T0 + 430,
 				ended_at: T0 + 430
 			});
-			expect(JSON.parse(stroke.points_json)).toEqual([
+			const strokePoints = (
+				db
+					.query(
+						'SELECT points_json FROM stroke_batches WHERE match_id = ? AND stroke_id = ? ORDER BY seq ASC'
+					)
+					.all(matchId, 'f1') as Array<{ points_json: string }>
+			).flatMap((batch) => JSON.parse(batch.points_json) as unknown[]);
+			expect(strokePoints).toEqual([
 				{ x: 0.25, y: 0.25, t: 100 },
 				{ x: 0.75, y: 0.75, t: 120 }
 			]);
@@ -1646,7 +1696,7 @@ describe('SQLite persistence integration', () => {
 			const corrupt = new Database(temp.path);
 			try {
 				corrupt
-					.query("UPDATE strokes SET points_json = 'not-json{{{' WHERE match_id = ?")
+					.query("UPDATE stroke_batches SET points_json = 'not-json{{{' WHERE match_id = ?")
 					.run(bad.matchId);
 			} finally {
 				corrupt.close();
@@ -1665,6 +1715,91 @@ describe('SQLite persistence integration', () => {
 				expect(
 					db.query('SELECT status FROM matches WHERE id = ?').get(good.matchId)
 				).toEqual({ status: 'active' });
+			});
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('abandons wrong-shaped persisted stroke points during boot recovery', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			game.engine.tick(T0 + 100);
+			game.engine.handle(
+				game.roleAId,
+				{ type: 'stroke_start', strokeId: 'shape1' as never, x: 0.2, y: 0.2 },
+				T0 + 150
+			);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query("UPDATE stroke_batches SET points_json = ? WHERE match_id = ?")
+					.run('[{"x":"BAD","y":0.2,"t":0}]', game.matchId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			expect(() => restarted.recover(T0 + 200)).not.toThrow();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(game.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+			});
+
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 300);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('persistence');
+			expect(reconnect.snapshot.match!.strokes).toEqual([]);
+			expect(reconnect.playerId).toBe(game.roleAId);
+			expectValidEffects([{
+				target: game.roleAId,
+				message: { type: 'welcome', protocol: 3, token: game.tokens.get(game.roleAId)!, snapshot: reconnect.snapshot }
+			}]);
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('returns an abandoned snapshot for bad persisted stroke JSON on lazy restore', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			game.engine.tick(T0 + 100);
+			game.engine.handle(
+				game.roleAId,
+				{ type: 'stroke_start', strokeId: 'lazy1' as never, x: 0.2, y: 0.2 },
+				T0 + 150
+			);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query("UPDATE stroke_batches SET points_json = 'not-json{{{' WHERE match_id = ?")
+					.run(game.matchId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			const reconnect = restarted.connect(game.tokens.get(game.roleBId)!, T0 + 200);
+			expect(reconnect.playerId).toBe(game.roleBId);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('persistence');
+			expect(reconnect.snapshot.match!.strokes).toEqual([]);
+			expect(reconnect.snapshot.self.playerId).toBe(game.roleBId);
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(game.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
 			});
 		} finally {
 			temp.dispose();
@@ -1719,8 +1854,7 @@ describe('SQLite persistence integration', () => {
 			temp.reopen();
 			const restarted = createRestartedEngine(temp.repository);
 			const reconnect = restarted.connect(sameRole.tokens.get(sameRole.roleAId)!, T0 + 100);
-			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
-			expect(reconnect.snapshot.match!.abandonedReason).toBe('persistence');
+			expect(reconnect.snapshot.match).toBeNull();
 			withReadonlyDatabase(temp.path, (db) => {
 				expect(
 					db
