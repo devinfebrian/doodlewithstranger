@@ -1,9 +1,12 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import * as v from 'valibot';
 import { parseClipPayload, type ClipPayload } from '../src/lib/clip';
 import {
 	GAME_PHASES,
+	MAX_POINTS_PER_STROKE,
+	StrokePointSchema,
 	isClipId,
 	type ClipId,
 	type DrawKind,
@@ -391,6 +394,74 @@ export class SqliteGameRepository implements GameRepository {
 		return row ? (row.id as MatchId) : null;
 	}
 
+	loadMatchIdentity(matchId: MatchId): {
+		match: PersistedMatch;
+		participants: [PersistedParticipantRecord, PersistedParticipantRecord];
+	} | null {
+		const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
+			| MatchRow
+			| null;
+		if (!matchRow) return null;
+		if (!GAME_PHASES.includes(matchRow.phase as GamePhase)) {
+			throw new Error('Invalid persisted phase');
+		}
+		if (
+			matchRow.status !== 'active' &&
+			matchRow.status !== 'complete' &&
+			matchRow.status !== 'abandoned'
+		) {
+			throw new Error('Invalid persisted match status');
+		}
+		if (matchRow.round !== 1 && matchRow.round !== 2) {
+			throw new Error('Invalid persisted round');
+		}
+		if (
+			(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
+			(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
+		) {
+			throw new Error('Invalid persisted scribble revealed flags');
+		}
+		const participantRows = this.db
+			.query(
+				`SELECT player_id, alias, role, token_hash
+				 FROM participants WHERE match_id = ? ORDER BY role ASC`
+			)
+			.all(matchId) as ParticipantRow[];
+		if (participantRows.length !== 2) {
+			throw new Error('A match needs exactly two participants');
+		}
+		const participants = participantRows.map(
+			(row): PersistedParticipantRecord => ({
+				playerId: row.player_id as PlayerId,
+				alias: row.alias,
+				role: row.role as RoundRole,
+				tokenHash: row.token_hash
+			})
+		) as [PersistedParticipantRecord, PersistedParticipantRecord];
+		if (!participants.some((participant) => participant.playerId === (matchRow.round1_scribbler_id as PlayerId))) {
+			throw new Error('Persisted round-1 scribbler is not a participant');
+		}
+		const match: PersistedMatch = {
+			id: matchRow.id as MatchId,
+			status: matchRow.status as MatchStatus,
+			phase: matchRow.phase as GamePhase,
+			round: matchRow.round as RoundNumber,
+			round1Category: matchRow.round1_category,
+			round2Category: matchRow.round2_category,
+			phaseStartedAt: matchRow.phase_started_at,
+			phaseDeadline: matchRow.phase_deadline,
+			createdAt: matchRow.created_at,
+			updatedAt: matchRow.updated_at,
+			completedAt: matchRow.completed_at,
+			abandonedAt: matchRow.abandoned_at,
+			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
+			round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
+			round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
+			round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
+		};
+		return { match, participants };
+	}
+
 	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void {
 		this.run(
 			`UPDATE matches SET
@@ -484,10 +555,23 @@ export class SqliteGameRepository implements GameRepository {
 		const pointsByStroke = new Map<string, StrokePoint[]>();
 		for (const batch of batchRows) {
 			const points: unknown = JSON.parse(batch.points_json);
-			if (!Array.isArray(points)) throw new Error('Invalid stroke points');
+			if (!Array.isArray(points) || points.length === 0) {
+				throw new Error('Invalid stroke points');
+			}
+			const validated: StrokePoint[] = [];
+			for (const point of points) {
+				const parsed = v.safeParse(StrokePointSchema, point);
+				if (!parsed.success) throw new Error('Invalid stroke point');
+				validated.push(parsed.output);
+			}
 			const existing = pointsByStroke.get(batch.stroke_id);
-			if (existing) existing.push(...(points as StrokePoint[]));
-			else pointsByStroke.set(batch.stroke_id, [...(points as StrokePoint[])]);
+			if (existing) {
+				existing.push(...validated);
+				if (existing.length > MAX_POINTS_PER_STROKE) throw new Error('Stroke point limit exceeded');
+			} else {
+				if (validated.length > MAX_POINTS_PER_STROKE) throw new Error('Stroke point limit exceeded');
+				pointsByStroke.set(batch.stroke_id, validated);
+			}
 		}
 		const strokes: PersistedStroke[] = strokeRows.map((row) => {
 			const points = pointsByStroke.get(row.stroke_id);

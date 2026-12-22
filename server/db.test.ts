@@ -256,6 +256,11 @@ class FlakyRepository implements GameRepository {
 		return this.inner.loadMatchState(matchId);
 	}
 
+	loadMatchIdentity(matchId: PersistedMatchState['match']['id']) {
+		this.guard('loadMatchIdentity');
+		return this.inner.loadMatchIdentity(matchId);
+	}
+
 	abandonMatchById(
 		matchId: PersistedMatchState['match']['id'],
 		at: number,
@@ -1710,6 +1715,91 @@ describe('SQLite persistence integration', () => {
 				expect(
 					db.query('SELECT status FROM matches WHERE id = ?').get(good.matchId)
 				).toEqual({ status: 'active' });
+			});
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('abandons wrong-shaped persisted stroke points during boot recovery', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			game.engine.tick(T0 + 100);
+			game.engine.handle(
+				game.roleAId,
+				{ type: 'stroke_start', strokeId: 'shape1' as never, x: 0.2, y: 0.2 },
+				T0 + 150
+			);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query("UPDATE stroke_batches SET points_json = ? WHERE match_id = ?")
+					.run('[{"x":"BAD","y":0.2,"t":0}]', game.matchId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			expect(() => restarted.recover(T0 + 200)).not.toThrow();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(game.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+			});
+
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 300);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('persistence');
+			expect(reconnect.snapshot.match!.strokes).toEqual([]);
+			expect(reconnect.playerId).toBe(game.roleAId);
+			expectValidEffects([{
+				target: game.roleAId,
+				message: { type: 'welcome', protocol: 3, token: game.tokens.get(game.roleAId)!, snapshot: reconnect.snapshot }
+			}]);
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('returns an abandoned snapshot for bad persisted stroke JSON on lazy restore', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			game.engine.tick(T0 + 100);
+			game.engine.handle(
+				game.roleAId,
+				{ type: 'stroke_start', strokeId: 'lazy1' as never, x: 0.2, y: 0.2 },
+				T0 + 150
+			);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query("UPDATE stroke_batches SET points_json = 'not-json{{{' WHERE match_id = ?")
+					.run(game.matchId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			const reconnect = restarted.connect(game.tokens.get(game.roleBId)!, T0 + 200);
+			expect(reconnect.playerId).toBe(game.roleBId);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('persistence');
+			expect(reconnect.snapshot.match!.strokes).toEqual([]);
+			expect(reconnect.snapshot.self.playerId).toBe(game.roleBId);
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(game.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
 			});
 		} finally {
 			temp.dispose();

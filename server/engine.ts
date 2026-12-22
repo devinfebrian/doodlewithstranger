@@ -139,9 +139,15 @@ export function classifyPersistedMatch(
 	state: PersistedMatchState,
 	now: number
 ): PersistedMatchVerdict {
-	if (state.match.status !== 'active') return 'restore';
 	if (!GAME_PHASES.includes(state.match.phase)) return 'abandon-persistence';
-	if (isTerminalPhase(state.match.phase)) return 'abandon-persistence';
+	const terminal = isTerminalPhase(state.match.phase);
+	if (state.match.status === 'complete') {
+		return state.match.phase === 'complete' ? 'restore' : 'abandon-persistence';
+	}
+	if (state.match.status === 'abandoned') {
+		return state.match.phase === 'abandoned' ? 'restore' : 'abandon-persistence';
+	}
+	if (terminal) return 'abandon-persistence';
 	if (NEXT_PHASE[state.match.phase] === undefined) return 'abandon-persistence';
 	if (state.match.phaseDeadline === null) return 'abandon-persistence';
 	if (state.participants.length !== 2) return 'abandon-persistence';
@@ -216,6 +222,9 @@ const NOOP_REPOSITORY: GameRepository = {
 	},
 	loadMatchState() {
 		throw new Error('No persisted match');
+	},
+	loadMatchIdentity() {
+		return null;
 	},
 	abandonMatchById() {},
 	close() {}
@@ -467,6 +476,41 @@ export class GameEngine {
 			} catch {
 				// Best-effort abandonment; never let one match block the rest.
 			}
+			if (!restoreDeadIntoMemory || tokenHash === undefined) return;
+			let identity: ReturnType<GameRepository['loadMatchIdentity']>;
+			try {
+				identity = this.repository.loadMatchIdentity(id);
+			} catch {
+				return;
+			}
+			if (!identity) return;
+			state = {
+				match: this.abandonedMatch(identity.match, now, 'persistence'),
+				participants: identity.participants,
+				strokes: [],
+				rounds: [
+					{
+						round: 1,
+						category: identity.match.round1Category,
+						label: null,
+						bet: null,
+						resolution: null
+					},
+					{
+						round: 2,
+						category: identity.match.round2Category,
+						label: null,
+						bet: null,
+						resolution: null
+					}
+				],
+				clipId: null
+			};
+			try {
+				this.restoreMatchState(state, now, tokenHash);
+			} catch {
+				// Unreadable identity behaves as no match.
+			}
 			return;
 		}
 		const verdict = classifyPersistedMatch(state, now);
@@ -580,7 +624,7 @@ export class GameEngine {
 		}
 
 		const strokes = roundStrokes(match);
-		if (strokes.some((stroke) => stroke.id === strokeId)) {
+		if (match.strokeMeta.has(strokeId)) {
 			this.pushError(player.id, 'bad_message', 'Stroke id already used', effects);
 			return;
 		}

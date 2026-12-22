@@ -127,6 +127,9 @@ class CountingRepository implements GameRepository {
 	loadMatchState(..._args: Parameters<GameRepository['loadMatchState']>): never {
 		throw new Error('No persisted match');
 	}
+	loadMatchIdentity(..._args: Parameters<GameRepository['loadMatchIdentity']>): null {
+		return null;
+	}
 	abandonMatchById(..._args: Parameters<GameRepository['abandonMatchById']>): void {}
 	close(): void {}
 }
@@ -208,6 +211,25 @@ describe('classifyPersistedMatch', () => {
 				T0 + 9999
 			)
 		).toBe('restore');
+	});
+
+	it('abandons persistence for status and phase mismatches', () => {
+		const mismatches: Array<
+			[PersistedMatchState['match']['status'], PersistedMatchState['match']['phase'], number | null]
+		> = [
+			['complete', 'round1_draw', T0 - 15000],
+			['complete', 'round1_draw', null],
+			['complete', 'abandoned', null],
+			['abandoned', 'round1_draw', T0 + 1000],
+			['abandoned', 'complete', null],
+			['active', 'complete', null],
+			['active', 'abandoned', T0 + 1000]
+		];
+		for (const [status, phase, deadline] of mismatches) {
+			expect(
+				classifyPersistedMatch(makePersistedState({ status, phase, deadline }), T0)
+			).toBe('abandon-persistence');
+		}
 	});
 });
 
@@ -839,6 +861,56 @@ describe('GameEngine scribble privacy and strokes', () => {
 		);
 		expectValidMessages(revealStart);
 		expect(errorCodesFor(revealStart, roleBId)).toEqual(['not_drawing']);
+	});
+
+	it('rejects a round-1 stroke id reused in round 2 without abandoning the match', () => {
+		const { engine, tokens, roleAId, roleBId } = setupPair();
+		engine.tick(T0 + 3000);
+		expect(
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 'shared' as StrokeId, x: 0.1, y: 0.1 },
+				T0 + 3200
+			)
+		).toEqual([]);
+		expect(
+			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'shared' as StrokeId }, T0 + 3300)
+		).toEqual([]);
+
+		// Round 1 reveal ends at T0+73000, when round 2 scribble starts.
+		engine.tick(T0 + 73000);
+		const round2 = engine.connect(tokens.get(roleAId)!, T0 + 73100).snapshot;
+		expect(round2.match!.phase).toBe('round2_scribble');
+		const round2Scribbler = round2.match!.self.canDraw ? roleAId : roleBId;
+
+		const reused = engine.handle(
+			round2Scribbler,
+			{ type: 'stroke_start', strokeId: 'shared' as StrokeId, x: 0.2, y: 0.2 },
+			T0 + 73200
+		);
+		expectValidMessages(reused);
+		expect(errorCodesFor(reused, round2Scribbler)).toEqual(['bad_message']);
+		expect(snapshotsFor(reused, round2Scribbler)).toEqual([]);
+		expect(snapshotsFor(reused, round2Scribbler === roleAId ? roleBId : roleAId)).toEqual([]);
+
+		const after = engine.connect(tokens.get(round2Scribbler)!, T0 + 73300).snapshot;
+		expect(after.match!.phase).toBe('round2_scribble');
+		expect(after.match!.strokes).toEqual([]);
+
+		expect(
+			engine.handle(
+				round2Scribbler,
+				{ type: 'stroke_start', strokeId: 'fresh' as StrokeId, x: 0.2, y: 0.2 },
+				T0 + 73400
+			)
+		).toEqual([]);
+		expect(
+			engine.handle(
+				round2Scribbler,
+				{ type: 'stroke_end', strokeId: 'fresh' as StrokeId },
+				T0 + 73500
+			)
+		).toEqual([]);
 	});
 
 	it('enforces batch and per-stroke caps with no partial appends', () => {

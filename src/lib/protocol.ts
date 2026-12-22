@@ -112,7 +112,7 @@ export function drawKindForPhase(phase: GamePhase): DrawKind | null {
 	}
 }
 
-const StrokePointSchema = v.object({
+export const StrokePointSchema = v.object({
 	x: coordinate,
 	y: coordinate,
 	t: nonNegativeInteger

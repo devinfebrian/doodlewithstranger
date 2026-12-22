@@ -149,6 +149,10 @@ export interface GameRepository {
 	listActiveMatchIds(): MatchId[];
 	findLatestMatchIdByTokenHash(tokenHash: string): MatchId | null;
 	loadMatchState(matchId: MatchId): PersistedMatchState;
+	loadMatchIdentity(matchId: MatchId): {
+		match: PersistedMatch;
+		participants: [PersistedParticipantRecord, PersistedParticipantRecord];
+	} | null;
 	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void;
 	close(): void;
 }
