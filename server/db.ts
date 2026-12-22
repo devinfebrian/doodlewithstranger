@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { parseClipPayload, type ClipPayload } from '../src/lib/clip';
 import {
+	GAME_PHASES,
 	isClipId,
 	type ClipId,
 	type DrawKind,
@@ -316,14 +317,14 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	loadActiveMatchStates(): PersistedMatchState[] {
+	listActiveMatchIds(): MatchId[] {
 		const rows = this.db
 			.query("SELECT id FROM matches WHERE status = 'active' ORDER BY created_at ASC, rowid ASC")
 			.all() as Array<{ id: string }>;
-		return rows.map((row) => this.loadMatchState(row.id as MatchId));
+		return rows.map((row) => row.id as MatchId);
 	}
 
-	findLatestMatchStateByTokenHash(tokenHash: string): PersistedMatchState | null {
+	findLatestMatchIdByTokenHash(tokenHash: string): MatchId | null {
 		const row = this.db
 			.query(
 				`SELECT m.id FROM participants p
@@ -333,19 +334,41 @@ export class SqliteGameRepository implements GameRepository {
 				 LIMIT 1`
 			)
 			.get(tokenHash) as { id: string } | null;
-		if (!row) return null;
-		return this.loadMatchState(row.id as MatchId);
+		return row ? (row.id as MatchId) : null;
+	}
+
+	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void {
+		this.run(
+			`UPDATE matches SET
+				status = 'abandoned', phase = 'abandoned', phase_deadline = NULL,
+				completed_at = NULL, abandoned_at = ?, abandoned_reason = ?, updated_at = ?
+			 WHERE id = ?`,
+			[at, reason, at, matchId]
+		);
 	}
 
 	close(): void {
 		this.db.close();
 	}
 
-	private loadMatchState(matchId: MatchId): PersistedMatchState {
+	loadMatchState(matchId: MatchId): PersistedMatchState {
 		const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
 			| MatchRow
 			| null;
 		if (!matchRow) throw new Error('Match row not found');
+		if (!GAME_PHASES.includes(matchRow.phase as GamePhase)) {
+			throw new Error('Invalid persisted phase');
+		}
+		if (
+			matchRow.status !== 'active' &&
+			matchRow.status !== 'complete' &&
+			matchRow.status !== 'abandoned'
+		) {
+			throw new Error('Invalid persisted match status');
+		}
+		if (matchRow.round !== 1 && matchRow.round !== 2) {
+			throw new Error('Invalid persisted round');
+		}
 		const match: PersistedMatch = {
 			id: matchRow.id as MatchId,
 			status: matchRow.status as MatchStatus,

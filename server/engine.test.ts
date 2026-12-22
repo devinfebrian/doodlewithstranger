@@ -897,6 +897,43 @@ describe('GameEngine scribble privacy and strokes', () => {
 		expect(strokeSnap.match!.strokes).toHaveLength(MAX_STROKES_PER_ROUND);
 	});
 
+	it('keeps scribble strokes private when the match is abandoned during scribble', () => {
+		const { engine, tokens, roleAId, roleBId } = setupPair({ scribbleMs: 30000 });
+		engine.tick(T0 + 3000);
+		expect(
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_start', strokeId: 'sec1' as StrokeId, x: 0.3, y: 0.3 },
+				T0 + 4000
+			)
+		).toEqual([]);
+		expect(
+			engine.handle(
+				roleAId,
+				{ type: 'stroke_points', strokeId: 'sec1' as StrokeId, points: [{ x: 0.4, y: 0.4 }] },
+				T0 + 4100
+			)
+		).toEqual([]);
+		expect(engine.handle(roleAId, { type: 'stroke_end', strokeId: 'sec1' as StrokeId }, T0 + 4200)).toEqual(
+			[]
+		);
+
+		engine.disconnect(roleAId, T0 + 5000);
+		const graceExpiry = T0 + 5000 + 15000;
+		const expired = engine.tick(graceExpiry);
+		expectValidMessages(expired);
+		const finisherAbandoned = lastSnapshotFor(expired, roleBId);
+		expect(finisherAbandoned.match!.phase).toBe('abandoned');
+		expect(finisherAbandoned.match!.abandonedReason).toBe('disconnect');
+		expect(finisherAbandoned.match!.strokes).toEqual([]);
+		const scribblerAbandoned = lastSnapshotFor(expired, roleAId);
+		expect(scribblerAbandoned.match!.strokes.map((stroke) => stroke.id)).toEqual(['sec1']);
+
+		const finisherReconnect = engine.connect(tokens.get(roleBId)!, graceExpiry + 100);
+		expect(finisherReconnect.snapshot.match!.phase).toBe('abandoned');
+		expect(finisherReconnect.snapshot.match!.strokes).toEqual([]);
+	});
+
 	it('advances phases first and rejects late strokes against the new phase', () => {
 		const { engine, tokens, roleAId, roleBId } = setupPair();
 		engine.tick(T0 + 3000);

@@ -24,6 +24,7 @@ export const MAX_LABEL_LENGTH = 40;
 export const MAX_BET_LENGTH = 40;
 export const MAX_SUBMISSION_RAW_LENGTH = 256;
 export const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
+export const MAX_WS_HARD_PAYLOAD_BYTES = 256 * 1024;
 
 export const ROUND_OUTCOMES = ['correct', 'incorrect', 'no_label', 'no_bet'] as const;
 export const ABANDONED_REASONS = ['disconnect', 'persistence'] as const;

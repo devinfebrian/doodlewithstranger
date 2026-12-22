@@ -127,4 +127,10 @@ describe('clip payload parsing', () => {
 		expect(parseClipPayload('{')).toBeNull();
 		expect(parseClipPayload('null')).toBeNull();
 	});
+
+	it('rejects a three-round payload instead of truncating it', () => {
+		const base = validClip();
+		const threeRounds = { ...base, rounds: [base.rounds[0], base.rounds[1], base.rounds[0]] };
+		expect(parseClipPayload(JSON.stringify(threeRounds))).toBeNull();
+	});
 });

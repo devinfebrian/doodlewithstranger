@@ -45,7 +45,7 @@ const ClipRoundSchema = v.pipe(
 export const ClipPayloadSchema = v.pipe(
 	v.strictObject({
 		version: v.literal(CLIP_VERSION),
-		rounds: v.tuple([ClipRoundSchema, ClipRoundSchema])
+		rounds: v.strictTuple([ClipRoundSchema, ClipRoundSchema])
 	}),
 	v.check(
 		(value) => value.rounds[0].round === 1 && value.rounds[1].round === 2,

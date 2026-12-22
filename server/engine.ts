@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+	GAME_PHASES,
 	MAX_BATCH_POINTS,
 	MAX_POINTS_PER_ROUND,
 	MAX_POINTS_PER_STROKE,
@@ -169,6 +170,7 @@ interface MatchState {
 	round1ScribblerId: PlayerId;
 	round1Strokes: StrokeView[];
 	round2Strokes: StrokeView[];
+	scribbleRevealed: [boolean, boolean];
 	strokeMeta: Map<StrokeId, StrokeMeta>;
 	activeStroke: StrokeView | null;
 	labels: [SubmissionState | null, SubmissionState | null];
@@ -185,12 +187,16 @@ const NOOP_REPOSITORY: GameRepository = {
 	saveLabel() {},
 	saveBet() {},
 	resolveRound() {},
-	loadActiveMatchStates() {
+	listActiveMatchIds() {
 		return [];
 	},
-	findLatestMatchStateByTokenHash() {
+	findLatestMatchIdByTokenHash() {
 		return null;
 	},
+	loadMatchState() {
+		throw new Error('No persisted match');
+	},
+	abandonMatchById() {},
 	close() {}
 };
 
@@ -420,9 +426,10 @@ export class GameEngine {
 	}
 
 	recover(now: number): void {
-		const states = this.repository.loadActiveMatchStates();
-		for (const state of states) {
+		const ids = this.repository.listActiveMatchIds();
+		for (const id of ids) {
 			try {
+				const state = this.repository.loadMatchState(id);
 				if (!this.isRecoverableActiveState(state)) {
 					this.persistAbandonedState(state, now, 'persistence');
 					continue;
@@ -436,9 +443,9 @@ export class GameEngine {
 				this.restoreMatchState(state, now);
 			} catch {
 				try {
-					this.persistAbandonedState(state, now, 'persistence');
+					this.repository.abandonMatchById(id, now, 'persistence');
 				} catch {
-					// Best-effort recovery abandonment; never prevent the server from booting.
+					// Best-effort recovery abandonment; never let one match block the rest.
 				}
 			}
 		}
@@ -835,6 +842,7 @@ export class GameEngine {
 				round1ScribblerId: roleAId,
 				round1Strokes: [],
 				round2Strokes: [],
+				scribbleRevealed: [false, false],
 				strokeMeta: new Map(),
 				activeStroke: null,
 				labels: [null, null],
@@ -893,6 +901,10 @@ export class GameEngine {
 
 	private advanceMatch(match: MatchState, now: number, effects: Effect[]): void {
 		while (!isTerminalPhase(match.phase)) {
+			if (NEXT_PHASE[match.phase] === undefined) {
+				this.failPersistence(match, now, effects);
+				return;
+			}
 			const phaseDue = match.phaseDeadline;
 			let graceDue: number | null = null;
 			for (const playerId of match.players) {
@@ -931,6 +943,8 @@ export class GameEngine {
 			if (!this.flushActiveStroke(match, startAt, now, effects)) return false;
 		}
 		match.phase = next;
+		if (next === 'round1_draw') match.scribbleRevealed[0] = true;
+		if (next === 'round2_draw') match.scribbleRevealed[1] = true;
 		match.phaseStartedAt = startAt;
 		match.updatedAt = startAt;
 
@@ -1259,20 +1273,38 @@ export class GameEngine {
 	}
 
 	private restoreLatestForTokenHash(tokenHash: string, now: number): void {
-		let stored: PersistedMatchState | null;
+		let matchId: MatchId | null;
 		try {
-			stored = this.repository.findLatestMatchStateByTokenHash(tokenHash);
+			matchId = this.repository.findLatestMatchIdByTokenHash(tokenHash);
 		} catch {
 			return;
 		}
-		if (stored === null) return;
+		if (matchId === null) return;
 
-		const deadline = stored.match.phaseDeadline;
-		const expiredActive =
+		let stored: PersistedMatchState;
+		try {
+			stored = this.repository.loadMatchState(matchId);
+		} catch {
+			try {
+				this.repository.abandonMatchById(matchId, now, 'persistence');
+			} catch {
+				// Best-effort abandonment of a corrupt latest match.
+			}
+			return;
+		}
+
+		if (stored.match.status === 'active' && !this.isRecoverableActiveState(stored)) {
+			try {
+				this.repository.abandonMatchById(matchId, now, 'persistence');
+			} catch {
+				// Still report the match as abandoned in memory.
+			}
+			stored = { ...stored, match: this.abandonedMatch(stored.match, now, 'persistence') };
+		} else if (
 			stored.match.status === 'active' &&
-			!isTerminalPhase(stored.match.phase) &&
-			(deadline === null || deadline <= now);
-		if (expiredActive) {
+			stored.match.phaseDeadline !== null &&
+			stored.match.phaseDeadline <= now
+		) {
 			try {
 				this.closeOpenStrokes(stored);
 			} catch {
@@ -1298,8 +1330,15 @@ export class GameEngine {
 		now: number,
 		suppliedTokenHash?: string
 	): MatchState {
-		const participantA = state.participants.find((participant) => participant.role === 'A');
-		const participantB = state.participants.find((participant) => participant.role === 'B');
+		const distinct = state.participants.filter(
+			(participant, index, all) =>
+				all.findIndex((other) => other.playerId === participant.playerId) === index
+		);
+		const participantA =
+			state.participants.find((participant) => participant.role === 'A') ?? distinct[0];
+		const participantB =
+			state.participants.find((participant) => participant.role === 'B' && participant.playerId !== participantA?.playerId) ??
+			distinct.find((participant) => participant.playerId !== participantA?.playerId);
 		if (!participantA || !participantB || participantA.playerId === participantB.playerId) {
 			throw new Error('Invalid match participants');
 		}
@@ -1359,6 +1398,25 @@ export class GameEngine {
 			};
 		};
 
+		const scribbleRevealedFor = (round: RoundNumber): boolean => {
+			const record = round === 1 ? round1 : round2;
+			if (record.label !== null || record.bet !== null || record.resolution !== null) return true;
+			if (state.strokes.some((stroke) => stroke.stroke.round === round && stroke.stroke.kind === 'finish')) {
+				return true;
+			}
+			if (round === 1) {
+				return [
+					'round1_draw',
+					'round1_reveal',
+					'round2_scribble',
+					'round2_draw',
+					'round2_reveal',
+					'complete'
+				].includes(state.match.phase);
+			}
+			return ['round2_draw', 'round2_reveal', 'complete'].includes(state.match.phase);
+		};
+
 		const match: MatchState = {
 			id: state.match.id,
 			players,
@@ -1384,6 +1442,7 @@ export class GameEngine {
 			round1ScribblerId: state.match.round === 1 ? participantA.playerId : participantB.playerId,
 			round1Strokes,
 			round2Strokes,
+			scribbleRevealed: [scribbleRevealedFor(1), scribbleRevealedFor(2)],
 			strokeMeta,
 			activeStroke: null,
 			labels: [restoredSubmission(round1.label), restoredSubmission(round2.label)],
@@ -1431,7 +1490,9 @@ export class GameEngine {
 
 	private isRecoverableActiveState(state: PersistedMatchState): boolean {
 		if (state.match.status !== 'active') return false;
+		if (!GAME_PHASES.includes(state.match.phase)) return false;
 		if (isTerminalPhase(state.match.phase)) return false;
+		if (NEXT_PHASE[state.match.phase] === undefined) return false;
 		if (state.match.phaseDeadline === null) return false;
 		if (state.participants.length !== 2) return false;
 		const roles = state.participants.map((participant) => participant.role);

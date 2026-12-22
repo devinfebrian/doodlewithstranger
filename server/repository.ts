@@ -127,7 +127,9 @@ export interface GameRepository {
 		match: PersistedMatch,
 		roles?: readonly ParticipantRoleRecord[]
 	): void;
-	loadActiveMatchStates(): PersistedMatchState[];
-	findLatestMatchStateByTokenHash(tokenHash: string): PersistedMatchState | null;
+	listActiveMatchIds(): MatchId[];
+	findLatestMatchIdByTokenHash(tokenHash: string): MatchId | null;
+	loadMatchState(matchId: MatchId): PersistedMatchState;
+	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void;
 	close(): void;
 }

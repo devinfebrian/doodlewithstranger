@@ -231,14 +231,28 @@ class FlakyRepository implements GameRepository {
 		this.inner.saveBet(...args);
 	}
 
-	loadActiveMatchStates(): PersistedMatchState[] {
-		this.guard('loadActiveMatchStates');
-		return this.inner.loadActiveMatchStates();
+	listActiveMatchIds(): PersistedMatchState['match']['id'][] {
+		this.guard('listActiveMatchIds');
+		return this.inner.listActiveMatchIds();
 	}
 
-	findLatestMatchStateByTokenHash(tokenHash: string): PersistedMatchState | null {
-		this.guard('findLatestMatchStateByTokenHash');
-		return this.inner.findLatestMatchStateByTokenHash(tokenHash);
+	findLatestMatchIdByTokenHash(tokenHash: string): PersistedMatchState['match']['id'] | null {
+		this.guard('findLatestMatchIdByTokenHash');
+		return this.inner.findLatestMatchIdByTokenHash(tokenHash);
+	}
+
+	loadMatchState(matchId: PersistedMatchState['match']['id']): PersistedMatchState {
+		this.guard('loadMatchState');
+		return this.inner.loadMatchState(matchId);
+	}
+
+	abandonMatchById(
+		matchId: PersistedMatchState['match']['id'],
+		at: number,
+		reason: Parameters<GameRepository['abandonMatchById']>[2]
+	): void {
+		this.guard('abandonMatchById');
+		this.inner.abandonMatchById(matchId, at, reason);
 	}
 
 	resolveRound(...args: Parameters<GameRepository['resolveRound']>): void {
@@ -1526,9 +1540,10 @@ describe('SQLite persistence integration', () => {
 		const temp = createTempDatabase();
 		try {
 			const game = createGame(temp.repository);
-			const active = temp.repository.loadActiveMatchStates();
-			expect(active).toHaveLength(1);
-			expect(active[0]!.match.id).toBe(game.matchId);
+			const activeIds = temp.repository.listActiveMatchIds();
+			expect(activeIds).toHaveLength(1);
+			expect(activeIds[0]).toBe(game.matchId);
+			const active = [temp.repository.loadMatchState(game.matchId)];
 			expect(active[0]!.participants.map((participant) => participant.role)).toEqual(['A', 'B']);
 			expect(active[0]!.participants.map((participant) => participant.alias)).toEqual([
 				game.aliasA,
@@ -1542,9 +1557,9 @@ describe('SQLite persistence integration', () => {
 
 			const tokenHashA = createHash('sha256').update(game.tokens.get(game.roleAId)!).digest('hex');
 			const tokenHashB = createHash('sha256').update(game.tokens.get(game.roleBId)!).digest('hex');
-			expect(temp.repository.findLatestMatchStateByTokenHash(tokenHashA)?.match.id).toBe(game.matchId);
-			expect(temp.repository.findLatestMatchStateByTokenHash(tokenHashB)?.match.id).toBe(game.matchId);
-			expect(temp.repository.findLatestMatchStateByTokenHash('missing')).toBeNull();
+			expect(temp.repository.findLatestMatchIdByTokenHash(tokenHashA)).toBe(game.matchId);
+			expect(temp.repository.findLatestMatchIdByTokenHash(tokenHashB)).toBe(game.matchId);
+			expect(temp.repository.findLatestMatchIdByTokenHash('missing')).toBeNull();
 
 			const completed = {
 				...active[0]!.match,
@@ -1562,14 +1577,239 @@ describe('SQLite persistence integration', () => {
 				createdAt: T0 + 1000
 			});
 
-			expect(temp.repository.loadActiveMatchStates()).toEqual([]);
-			const found = temp.repository.findLatestMatchStateByTokenHash(tokenHashA);
+			expect(temp.repository.listActiveMatchIds()).toEqual([]);
+			const found = temp.repository.loadMatchState(
+				temp.repository.findLatestMatchIdByTokenHash(tokenHashA)!
+			);
 			expect(found?.match.status).toBe('complete');
 			expect(found?.clipId).toBe('clip_test');
 			expect(readClip('clip_test', temp.path)).toEqual(payload);
 			expect(readClip('missing', temp.path)).toBeNull();
 			expect(readClip('bad id!', temp.path)).toBeNull();
 			expect(readClip('clip_test', join(temp.path, 'missing.db'))).toBeNull();
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('isolates a corrupt active match during boot recovery and restores the valid one', () => {
+		const temp = createTempDatabase();
+		try {
+			const good = createGame(temp.repository);
+			let badCounter = 0;
+			const bad = createGame(temp.repository, { newId: () => `badid_${++badCounter}` });
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query('DELETE FROM participants WHERE match_id = ? AND player_id = ?')
+					.run(bad.matchId, bad.roleAId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			expect(() => restarted.recover(T0 + 50)).not.toThrow();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(bad.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(good.matchId)
+				).toEqual({ status: 'active', phase: 'matched', abandoned_reason: null });
+			});
+
+			const reconnect = restarted.connect(good.tokens.get(good.roleAId)!, T0 + 60);
+			expect(reconnect.snapshot.match!.id).toBe(good.matchId);
+			expect(reconnect.snapshot.match!.phase).toBe('matched');
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('isolates a corrupt stroke payload during boot recovery', () => {
+		const temp = createTempDatabase();
+		try {
+			const good = createGame(temp.repository);
+			let badCounter = 0;
+			const bad = createGame(temp.repository, { newId: () => `badid_${++badCounter}` });
+			bad.engine.handle(
+				bad.roleAId,
+				{ type: 'stroke_start', strokeId: 'bad1' as never, x: 0.2, y: 0.2 },
+				T0 + 150
+			);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query("UPDATE strokes SET points_json = 'not-json{{{' WHERE match_id = ?")
+					.run(bad.matchId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			expect(() => restarted.recover(T0 + 50)).not.toThrow();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(bad.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+				expect(
+					db.query('SELECT status FROM matches WHERE id = ?').get(good.matchId)
+				).toEqual({ status: 'active' });
+			});
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('rejects an unknown persisted phase at recovery instead of restoring it', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query("UPDATE matches SET phase = 'bogus_phase' WHERE id = ?")
+					.run(game.matchId);
+			} finally {
+				corrupt.close();
+			}
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			expect(() => restarted.recover(T0 + 100)).not.toThrow();
+
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(game.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+			});
+
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 200);
+			expect(restarted.nextDeadline()).toBeNull();
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('abandons invalid active states on lazy restore instead of orphaning them', () => {
+		const temp = createTempDatabase();
+		try {
+			const sameRole = createGame(temp.repository);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query('UPDATE participants SET role = ? WHERE match_id = ? AND player_id = ?')
+					.run('A', sameRole.matchId, sameRole.roleBId);
+			} finally {
+				corrupt.close();
+			}
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			const reconnect = restarted.connect(sameRole.tokens.get(sameRole.roleAId)!, T0 + 100);
+			expect(reconnect.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect.snapshot.match!.abandonedReason).toBe('persistence');
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(sameRole.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+			});
+
+			const nullDeadline = createGame(temp.repository);
+			const corrupt2 = new Database(temp.path);
+			try {
+				corrupt2
+					.query('UPDATE matches SET phase_deadline = NULL WHERE id = ?')
+					.run(nullDeadline.matchId);
+			} finally {
+				corrupt2.close();
+			}
+			const restarted2 = createRestartedEngine(temp.repository);
+			const reconnect2 = restarted2.connect(
+				nullDeadline.tokens.get(nullDeadline.roleAId)!,
+				T0 + 100
+			);
+			expect(reconnect2.snapshot.match!.phase).toBe('abandoned');
+			expect(reconnect2.snapshot.match!.abandonedReason).toBe('persistence');
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, abandoned_reason FROM matches WHERE id = ?')
+						.get(nullDeadline.matchId)
+				).toEqual({ status: 'abandoned', abandoned_reason: 'persistence' });
+			});
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('abandons a structurally corrupt latest match on lazy restore', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository);
+			const corrupt = new Database(temp.path);
+			try {
+				corrupt
+					.query('DELETE FROM participants WHERE match_id = ? AND player_id = ?')
+					.run(game.matchId, game.roleBId);
+			} finally {
+				corrupt.close();
+			}
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			const reconnect = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 100);
+			expect(reconnect.snapshot.match).toBeNull();
+			withReadonlyDatabase(temp.path, (db) => {
+				expect(
+					db
+						.query('SELECT status, phase, abandoned_reason FROM matches WHERE id = ?')
+						.get(game.matchId)
+				).toEqual({ status: 'abandoned', phase: 'abandoned', abandoned_reason: 'persistence' });
+			});
+		} finally {
+			temp.dispose();
+		}
+	});
+
+	it('keeps scribble strokes private after restart restore of an abandoned match', () => {
+		const temp = createTempDatabase();
+		try {
+			const game = createGame(temp.repository, { scribbleMs: 50000 });
+			game.engine.tick(T0 + 100);
+			game.engine.handle(
+				game.roleAId,
+				{ type: 'stroke_start', strokeId: 'sec1' as never, x: 0.3, y: 0.3 },
+				T0 + 150
+			);
+			game.engine.handle(
+				game.roleAId,
+				{ type: 'stroke_end', strokeId: 'sec1' as never },
+				T0 + 180
+			);
+			game.engine.disconnect(game.roleAId, T0 + 200);
+			game.engine.tick(T0 + 200 + 500);
+
+			temp.reopen();
+			const restarted = createRestartedEngine(temp.repository);
+			const finisher = restarted.connect(game.tokens.get(game.roleBId)!, T0 + 1000);
+			expect(finisher.snapshot.match!.phase).toBe('abandoned');
+			expect(finisher.snapshot.match!.strokes).toEqual([]);
+			const scribbler = restarted.connect(game.tokens.get(game.roleAId)!, T0 + 1100);
+			expect(scribbler.snapshot.match!.strokes.map((stroke) => stroke.id)).toEqual(['sec1']);
 		} finally {
 			temp.dispose();
 		}
