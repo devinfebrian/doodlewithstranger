@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const MOBILE_VIEWPORT = { width: 390, height: 844 };
 const EVIDENCE_DIR = join('test-artifacts', 'evidence');
@@ -16,8 +16,8 @@ const OUTCOME_TEXT = {
 type Role = 'Scribbler' | 'Finisher';
 type Outcome = keyof typeof OUTCOME_TEXT;
 
-async function nonBackgroundPixels(page: Page): Promise<number> {
-	return page.locator('[data-testid="drawing-canvas"]').evaluate((element) => {
+async function canvasPixels(locator: Locator): Promise<number> {
+	return locator.evaluate((element) => {
 		const canvas = element as HTMLCanvasElement;
 		const context = canvas.getContext('2d');
 		if (!context) return 0;
@@ -33,6 +33,10 @@ async function nonBackgroundPixels(page: Page): Promise<number> {
 		}
 		return count;
 	});
+}
+
+function nonBackgroundPixels(page: Page): Promise<number> {
+	return canvasPixels(page.locator('[data-testid="drawing-canvas"]'));
 }
 
 async function dragOnCanvas(page: Page, points: Array<[number, number]>): Promise<void> {
@@ -86,6 +90,47 @@ async function readToken(page: Page): Promise<string> {
 	const token = await page.evaluate(() => window.sessionStorage.getItem('doodle.reconnectToken'));
 	if (!token) throw new Error('Missing reconnect token in sessionStorage');
 	return token;
+}
+
+function extractWelcomePlayerId(raw: string): string | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== 'object' || parsed === null) return null;
+	if (!('type' in parsed) || parsed.type !== 'welcome') return null;
+	if (!('snapshot' in parsed)) return null;
+	const snapshot = parsed.snapshot;
+	if (typeof snapshot !== 'object' || snapshot === null) return null;
+	if (!('self' in snapshot)) return null;
+	const self = snapshot.self;
+	if (typeof self !== 'object' || self === null) return null;
+	if (!('playerId' in self) || typeof self.playerId !== 'string') return null;
+	return self.playerId;
+}
+
+function capturePlayerId(page: Page): Promise<string> {
+	const { promise, resolve, reject } = Promise.withResolvers<string>();
+	let settled = false;
+	const timer = setTimeout(() => {
+		if (settled) return;
+		settled = true;
+		reject(new Error('Timed out waiting for welcome player id'));
+	}, 15_000);
+	page.on('websocket', (socket) => {
+		socket.on('framereceived', (event) => {
+			if (settled) return;
+			const raw = typeof event.payload === 'string' ? event.payload : event.payload.toString('utf8');
+			const playerId = extractWelcomePlayerId(raw);
+			if (playerId === null) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve(playerId);
+		});
+	});
+	return promise;
 }
 
 function sha256Hex(value: string): string {
@@ -145,6 +190,8 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 	const contextB = await browser.newContext({ viewport: MOBILE_VIEWPORT });
 	const pageA = await contextA.newPage();
 	const pageB = await contextB.newPage();
+	const playerIdAPromise = capturePlayerId(pageA);
+	const playerIdBPromise = capturePlayerId(pageB);
 
 	try {
 		await Promise.all([pageA.goto('/'), pageB.goto('/')]);
@@ -153,6 +200,8 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 		const gameB = pageB.getByTestId('game');
 		await expect(gameA).toHaveAttribute('data-connection', 'online');
 		await expect(gameB).toHaveAttribute('data-connection', 'online');
+		const playerIdA = await playerIdAPromise;
+		const playerIdB = await playerIdBPromise;
 
 		for (const page of [pageA, pageB]) {
 			await expectNoTextEntry(page);
@@ -616,6 +665,79 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageB, '10-complete-b')
 		]);
 
+		// Clip sharing and public replay page.
+		const clipHrefs = await Promise.all([
+			pageA.getByTestId('clip-link').getAttribute('href'),
+			pageB.getByTestId('clip-link').getAttribute('href')
+		]);
+		expect(clipHrefs[0]).toMatch(/^\/clips\/[A-Za-z0-9_-]{1,128}$/);
+		expect(clipHrefs[1]).toBe(clipHrefs[0]);
+		const clipId = clipHrefs[0]!.slice('/clips/'.length);
+		const appOrigin = new URL(pageA.url()).origin;
+		for (const page of [pageA, pageB]) {
+			await expect(page.getByTestId('clip-link')).toBeVisible();
+			await expect(page.getByTestId('share-clip-button')).toBeVisible();
+			await expect(page.getByTestId('clip-link')).toHaveAttribute('href', `/clips/${clipId}`);
+			await expect(page.getByTestId('play-again-button')).toBeVisible();
+			await expectNoTextEntry(page);
+		}
+
+		await contextA.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: appOrigin });
+		await pageA.getByTestId('share-clip-button').click();
+		await expect(pageA.getByTestId('clip-share-status')).toHaveText('Link copied');
+		await expect
+			.poll(() => pageA.evaluate(() => navigator.clipboard.readText()))
+			.toBe(`${appOrigin}/clips/${clipId}`);
+
+		const clipUrl = `${appOrigin}/clips/${clipId}`;
+		const clipContext = await browser.newContext({ viewport: MOBILE_VIEWPORT });
+		const clipPage = await clipContext.newPage();
+		try {
+			const clipResponse = await clipPage.goto(clipUrl);
+			expect(clipResponse?.status()).toBe(200);
+			const ssrHtml = (await clipResponse?.text()) ?? '';
+			await expect(clipPage.getByTestId('clip-page')).toBeVisible();
+			await expectNoTextEntry(clipPage);
+			const renderedHtml = await clipPage.content();
+			for (const secret of [match1Id!, tokenA, tokenB, playerIdA, playerIdB]) {
+				expect(secret.length).toBeGreaterThan(0);
+				expect(ssrHtml).not.toContain(secret);
+				expect(renderedHtml).not.toContain(secret);
+			}
+
+			const clipResult1 = clipPage.getByTestId('clip-result-1');
+			await expect(clipResult1).toHaveAttribute('data-outcome', 'correct');
+			const clipResult1Text = (await clipResult1.textContent()) ?? '';
+			expect(clipResult1Text).toContain('Velvet Cat');
+			expect(clipResult1Text).toContain('velvet   cat');
+			expect(clipResult1Text.toLowerCase()).toContain(category1);
+			const clipResult2 = clipPage.getByTestId('clip-result-2');
+			await expect(clipResult2).toHaveAttribute('data-outcome', 'incorrect');
+			const clipResult2Text = (await clipResult2.textContent()) ?? '';
+			expect(clipResult2Text).toContain('Mismatch One');
+			expect(clipResult2Text).toContain('Mismatch Two');
+			expect(clipResult2Text.toLowerCase()).toContain(category2);
+
+			await expect(clipPage.getByTestId('clip-scribbler-1')).toHaveText(scribblerAlias);
+			await expect(clipPage.getByTestId('clip-finisher-1')).toHaveText(finisherAlias);
+			await expect(clipPage.getByTestId('clip-scribbler-2')).toHaveText(finisherAlias);
+			await expect(clipPage.getByTestId('clip-finisher-2')).toHaveText(scribblerAlias);
+
+			const clipReplay = clipPage.getByTestId('clip-replay');
+			await expect(clipReplay).toHaveAttribute('data-clip-complete', 'true', { timeout: 8_000 });
+			expect(await canvasPixels(clipPage.getByTestId('clip-canvas-1'))).toBeGreaterThan(300);
+			expect(await canvasPixels(clipPage.getByTestId('clip-canvas-2'))).toBeGreaterThan(300);
+			await screenshot(clipPage, '14-clip-page');
+			await clipPage.getByTestId('clip-replay-button').click();
+			await expect(clipReplay).toHaveAttribute('data-clip-complete', 'false');
+			await expect(clipReplay).toHaveAttribute('data-clip-complete', 'true', { timeout: 8_000 });
+
+			const missingResponse = await clipPage.goto(`${appOrigin}/clips/not-a-real-clip`);
+			expect(missingResponse?.status()).toBe(404);
+		} finally {
+			await clipContext.close();
+		}
+
 		// Play again: new match id, matched phase, roles/aliases recorded.
 		await Promise.all([
 			pageA.getByTestId('play-again-button').click(),
@@ -712,6 +834,7 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 		const browserState = {
 			match1: {
 				id: match1Id,
+				clipId,
 				contexts: {
 					a: {
 						alias: aliasA,

@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from 'bun';
 import {
+	MAX_WS_HARD_PAYLOAD_BYTES,
 	MAX_WS_PAYLOAD_BYTES,
 	PROTOCOL_VERSION,
 	parseClientMessage,
@@ -61,6 +62,7 @@ const port = readPort();
 
 const repository = openGameRepository(resolveDatabasePath());
 const engine = new GameEngine({ repository });
+engine.recover(Date.now());
 const playerSockets = new Map<PlayerId, ServerWebSocket<SocketState>>();
 const allSockets = new Set<ServerWebSocket<SocketState>>();
 let timer: Timer | null = null;
@@ -111,6 +113,11 @@ function scheduleTimer(): void {
 
 function handleMessage(ws: ServerWebSocket<SocketState>, raw: string | Buffer): void {
 	if (ws.data.superseded) return;
+	const payloadBytes = typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.length;
+	if (payloadBytes > MAX_WS_PAYLOAD_BYTES) {
+		sendError(ws, 'bad_message', 'Message too large');
+		return;
+	}
 	if (typeof raw !== 'string') {
 		sendError(ws, 'bad_message', 'Messages must be JSON text');
 		return;
@@ -188,7 +195,7 @@ const server = Bun.serve<SocketState>({
 		return new Response('Not found', { status: 404 });
 	},
 	websocket: {
-		maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
+		maxPayloadLength: MAX_WS_HARD_PAYLOAD_BYTES,
 		idleTimeout: 0,
 		open(ws) {
 			allSockets.add(ws);
@@ -228,6 +235,7 @@ const server = Bun.serve<SocketState>({
 });
 
 console.log(`doodle game server listening on http://${server.hostname ?? host}:${server.port ?? port}`);
+scheduleTimer();
 
 function shutdown(): void {
 	if (stopping) return;

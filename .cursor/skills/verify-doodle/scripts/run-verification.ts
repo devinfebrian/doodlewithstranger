@@ -52,7 +52,8 @@ const REQUIRED_SCREENSHOTS = [
 	'12-nobet-submitted-finisher.png',
 	'12-nobet-waiting-scribbler.png',
 	'13-nobet-reveal-a.png',
-	'13-nobet-reveal-b.png'
+	'13-nobet-reveal-b.png',
+	'14-clip-page.png'
 ];
 const REQUIRED_EVIDENCE = [...REQUIRED_SCREENSHOTS, 'browser-state.json', 'doodle-verification.db'];
 
@@ -268,7 +269,8 @@ try {
 		env: cleanEnv({
 			PORT: String(APP_PORT),
 			HOST,
-			PUBLIC_GAME_WS_URL: `ws://${HOST}:${GAME_PORT}/ws`
+			PUBLIC_GAME_WS_URL: `ws://${HOST}:${GAME_PORT}/ws`,
+			DOODLE_DB_PATH: ISOLATED_DB_PATH
 		}),
 		stdout: appFd,
 		stderr: appFd

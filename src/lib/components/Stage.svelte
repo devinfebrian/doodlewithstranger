@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { roundForPhase, type MatchView, type RoundOutcome } from '#lib/protocol.ts';
+	import { roundForPhase, type MatchView } from '#lib/protocol.ts';
+	import { OUTCOME_TEXT } from '#lib/outcome-text.ts';
 	import type { GameSession } from '#lib/client/session.svelte.ts';
 	import Countdown from './Countdown.svelte';
 	import DrawingCanvas from './DrawingCanvas.svelte';
@@ -10,15 +11,10 @@
 		match: MatchView;
 	}
 
-	const OUTCOME_TEXT: Record<RoundOutcome, string> = {
-		correct: 'Correct — the guess matched the label.',
-		incorrect: 'Incorrect — the guess did not match the label.',
-		no_label: 'No label submitted in time.',
-		no_bet: 'No bet placed.'
-	};
-
 	let { session, match }: Props = $props();
 
+	let shareStatus = $state('');
+	let clipPath = $derived(match.clip ? `/clips/${match.clip.id}` : null);
 	let phase = $derived(match.phase);
 	let round = $derived(roundForPhase(phase) ?? match.round);
 	let isMatched = $derived(phase === 'matched');
@@ -96,6 +92,44 @@
 			? 'Roles swap next — get ready to switch pens.'
 			: 'That is the wrap-up — both rounds are done.'
 	);
+
+	function isAbortError(error: unknown): boolean {
+		return (
+			(typeof DOMException !== 'undefined' &&
+				error instanceof DOMException &&
+				error.name === 'AbortError') ||
+			(typeof error === 'object' &&
+				error !== null &&
+				'name' in error &&
+				error.name === 'AbortError')
+		);
+	}
+
+	async function shareClip(path: string): Promise<void> {
+		shareStatus = '';
+		const url = new URL(path, window.location.origin).href;
+
+		if (typeof navigator.clipboard?.writeText === 'function') {
+			try {
+				await navigator.clipboard.writeText(url);
+				shareStatus = 'Link copied';
+				return;
+			} catch {
+				// fall through to native share
+			}
+		}
+
+		if (typeof navigator.share === 'function') {
+			try {
+				await navigator.share({ title: 'Doodle clip', url });
+				return;
+			} catch (error) {
+				if (isAbortError(error)) return;
+			}
+		}
+
+		shareStatus = 'Could not copy — use Open clip instead.';
+	}
 </script>
 
 <section class="stage">
@@ -228,6 +262,31 @@
 					<p class="result-role">You were {roleInRound(item.round)}</p>
 				</article>
 			{/each}
+		</section>
+	{/if}
+
+	{#if isComplete && clipPath}
+		<section class="share" aria-label="Share clip">
+			<div class="share-actions">
+				<a
+					class="btn btn--ghost clip-link"
+					data-testid="clip-link"
+					href={clipPath}
+					target="_blank"
+					rel="noopener"
+				>
+					Open clip
+				</a>
+				<button
+					type="button"
+					class="btn btn--primary"
+					data-testid="share-clip-button"
+					onclick={() => void shareClip(clipPath)}
+				>
+					Share clip
+				</button>
+			</div>
+			<p class="share-status" data-testid="clip-share-status" role="status">{shareStatus}</p>
 		</section>
 	{/if}
 
@@ -520,5 +579,43 @@
 
 	.actions .fineprint {
 		text-align: center;
+	}
+
+	.share {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		max-width: 460px;
+		margin: 0 auto;
+		min-width: 0;
+	}
+
+	.share-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 8px 10px;
+		width: 100%;
+	}
+
+	.share-actions .btn {
+		flex: 1 1 180px;
+		min-width: 0;
+		max-width: 220px;
+	}
+
+	.clip-link {
+		text-decoration: none;
+	}
+
+	.share-status {
+		min-height: 1.2em;
+		text-align: center;
+		font-size: 0.84rem;
+		font-weight: 600;
+		color: var(--ink-soft);
+		overflow-wrap: anywhere;
 	}
 </style>

@@ -37,7 +37,8 @@ export default defineConfig({
 			env: {
 				PORT: String(APP_PORT),
 				HOST,
-				PUBLIC_GAME_WS_URL: `ws://${HOST}:${GAME_PORT}/ws`
+				PUBLIC_GAME_WS_URL: `ws://${HOST}:${GAME_PORT}/ws`,
+				DOODLE_DB_PATH: '.verify/doodle-verify.db'
 			},
 			url: `http://${HOST}:${APP_PORT}`,
 			reuseExistingServer,

@@ -1,5 +1,6 @@
 import {
 	drawKindForPhase,
+	type ClipId,
 	type GamePhase,
 	type MatchId,
 	type MatchView,
@@ -26,9 +27,12 @@ export interface MatchViewState {
 	players: [PlayerId, PlayerId];
 	round1Strokes: StrokeView[];
 	round2Strokes: StrokeView[];
+	round1ScribblerId: PlayerId;
+	scribbleRevealed: [boolean, boolean];
 	labels: [SubmissionState | null, SubmissionState | null];
 	bets: [SubmissionState | null, SubmissionState | null];
 	results: [RoundResultView | null, RoundResultView | null];
+	clipId: ClipId | null;
 	abandonedReason: AbandonedReason | null;
 }
 
@@ -70,8 +74,15 @@ export function roundStrokes(
 
 export function visibleStrokes(state: MatchViewState, viewerId: PlayerId): StrokeView[] {
 	const strokes = roundStrokes(state);
+	const slot = state.round - 1;
 	const kind = drawKindForPhase(state.phase);
 	if (kind === 'scribble' && state.roles.get(viewerId) !== 'A') return [];
+	if (!state.scribbleRevealed[slot]) {
+		const scribblerId = state.round === 1 ? state.round1ScribblerId : opponentOf(state.players, state.round1ScribblerId);
+		if (viewerId !== scribblerId) {
+			return strokes.filter((stroke) => stroke.kind !== 'scribble').map(cloneStroke);
+		}
+	}
 	return strokes.map(cloneStroke);
 }
 
@@ -120,6 +131,7 @@ export function buildMatchView(
 		strokes: visibleStrokes(state, viewerId),
 		roundResult: currentResult !== null ? cloneRoundResult(currentResult) : null,
 		completedRounds,
+		clip: state.clipId !== null ? { id: state.clipId } : null,
 		abandonedReason: state.abandonedReason
 	};
 }

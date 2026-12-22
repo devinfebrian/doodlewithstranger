@@ -33,7 +33,7 @@ Preconditions:
 - **Draw live.** Drag a second path on the Finisher's canvas. Both the Finisher's and the Scribbler's pixel counts rise by more than 400 within 3s. Take `test-artifacts/evidence/03-draw-active.png` and `03-draw-live-watch.png`.
 - **Scribbler is locked during draw.** Drag across the Scribbler's canvas box while it watches, then wait 300ms. Its pixel count changes by at most 20.
 - **Round 2 swapped roles.** During `round2_scribble`, the roles have swapped: the new Scribbler (previously the Finisher) has `data-can-draw="true"` and draws while the new Finisher stays blank and locked. In `round2_draw`, the canvases flip, the scribble is revealed to the new Finisher, and a finish stroke raises both canvases within 3s. The final drawing stays visible through reveal and complete.
-- **Unit boundary.** The wire caps and rejection paths are covered by `env -u BUN_OPTIONS bun --bun run test:unit --run server/engine.test.ts`. Expect 20 passed, including tests for wrong-role drawing, unknown active stroke, point limits, and late strokes.
+- **Unit boundary.** The wire caps and rejection paths are covered by `env -u BUN_OPTIONS bun --bun run test:unit --run server/engine.test.ts`. Expect all tests to pass, including wrong-role drawing, unknown active stroke, point limits, and late strokes.
 
 ## Gotchas
 

@@ -1,6 +1,6 @@
 import * as v from 'valibot';
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export const GAME_PHASES = [
 	'matched',
@@ -24,11 +24,13 @@ export const MAX_LABEL_LENGTH = 40;
 export const MAX_BET_LENGTH = 40;
 export const MAX_SUBMISSION_RAW_LENGTH = 256;
 export const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
+export const MAX_WS_HARD_PAYLOAD_BYTES = 256 * 1024;
 
 export const ROUND_OUTCOMES = ['correct', 'incorrect', 'no_label', 'no_bet'] as const;
 export const ABANDONED_REASONS = ['disconnect', 'persistence'] as const;
 
 const STROKE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const CLIP_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 const finiteNumber = v.pipe(v.number(), v.finite());
 const nonNegativeInteger = v.pipe(finiteNumber, v.integer(), v.minValue(0));
@@ -47,6 +49,11 @@ const PlayerIdSchema = v.pipe(
 	v.brand('PlayerId')
 );
 const MatchIdSchema = v.pipe(v.string(), v.minLength(1), v.maxLength(128), v.brand('MatchId'));
+const ClipIdSchema = v.pipe(
+	v.string(),
+	v.regex(CLIP_ID_PATTERN, 'Invalid clip id'),
+	v.brand('ClipId')
+);
 const StrokeIdSchema = v.pipe(
 	v.string(),
 	v.regex(STROKE_ID_PATTERN, 'Invalid stroke id'),
@@ -65,11 +72,16 @@ export type RoundRole = v.InferOutput<typeof RoundRoleSchema>;
 export type DrawKind = v.InferOutput<typeof DrawKindSchema>;
 export type PlayerId = v.InferOutput<typeof PlayerIdSchema>;
 export type MatchId = v.InferOutput<typeof MatchIdSchema>;
+export type ClipId = v.InferOutput<typeof ClipIdSchema>;
 export type StrokeId = v.InferOutput<typeof StrokeIdSchema>;
 export type ReconnectToken = v.InferOutput<typeof ReconnectTokenSchema>;
 
 export function isStrokeId(value: unknown): value is StrokeId {
 	return typeof value === 'string' && STROKE_ID_PATTERN.test(value);
+}
+
+export function isClipId(value: unknown): value is ClipId {
+	return typeof value === 'string' && CLIP_ID_PATTERN.test(value);
 }
 
 export function roundForPhase(phase: GamePhase): RoundNumber | null {
@@ -106,7 +118,7 @@ const StrokePointSchema = v.object({
 	t: nonNegativeInteger
 });
 const RawPointSchema = v.object({ x: coordinate, y: coordinate });
-const StrokeViewSchema = v.object({
+export const StrokeViewSchema = v.object({
 	id: StrokeIdSchema,
 	round: RoundSchema,
 	kind: DrawKindSchema,
@@ -117,7 +129,7 @@ const SelfSubmissionViewSchema = v.strictObject({
 	submitted: v.boolean(),
 	text: v.nullable(v.pipe(v.string(), v.minLength(1), v.maxLength(40)))
 });
-const RoundResultViewSchema = v.strictObject({
+export const RoundResultViewSchema = v.strictObject({
 	round: RoundSchema,
 	category: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
 	label: v.nullable(v.pipe(v.string(), v.minLength(1), v.maxLength(MAX_LABEL_LENGTH))),
@@ -135,6 +147,7 @@ const MatchOpponentViewSchema = v.object({
 	roundRole: RoundRoleSchema,
 	online: v.boolean()
 });
+const ClipRefSchema = v.strictObject({ id: ClipIdSchema });
 const MatchViewSchema = v.object({
 	id: MatchIdSchema,
 	phase: GamePhaseSchema,
@@ -147,6 +160,7 @@ const MatchViewSchema = v.object({
 	strokes: v.pipe(v.array(StrokeViewSchema), v.maxLength(MAX_STROKES_PER_ROUND)),
 	roundResult: v.nullable(RoundResultViewSchema),
 	completedRounds: v.pipe(v.array(RoundResultViewSchema), v.maxLength(2)),
+	clip: v.nullable(ClipRefSchema),
 	abandonedReason: v.nullable(v.picklist(ABANDONED_REASONS))
 });
 const SelfViewSchema = v.object({
@@ -252,6 +266,7 @@ export type SelfView = v.InferOutput<typeof SelfViewSchema>;
 export type SelfSubmissionView = v.InferOutput<typeof SelfSubmissionViewSchema>;
 export type RoundOutcome = v.InferOutput<typeof RoundOutcomeSchema>;
 export type RoundResultView = v.InferOutput<typeof RoundResultViewSchema>;
+export type ClipRef = v.InferOutput<typeof ClipRefSchema>;
 export type MatchSelfView = v.InferOutput<typeof MatchSelfViewSchema>;
 export type MatchOpponentView = v.InferOutput<typeof MatchOpponentViewSchema>;
 export type MatchView = v.InferOutput<typeof MatchViewSchema>;
