@@ -1,0 +1,15 @@
+.git
+.gitignore
+.idea
+.vscode
+node_modules
+build
+.svelte-kit
+data
+.verify
+test-artifacts
+test-results
+*.log
+.env
+.env.*
+!.env.example

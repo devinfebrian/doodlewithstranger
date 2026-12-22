@@ -14,7 +14,7 @@ import {
 import { StrokeBoard } from './strokes.svelte.ts';
 
 const TOKEN_STORAGE_KEY = 'doodle.reconnectToken';
-const DEFAULT_WS_PORT = 8787;
+const DEFAULT_WS_PORT = 8788;
 const TICK_MS = 100;
 const PING_INTERVAL_MS = 20_000;
 const RECONNECT_BASE_MS = 300;
