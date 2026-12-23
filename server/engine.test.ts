@@ -13,18 +13,33 @@ import {
 	type StrokeId
 } from '../src/lib/protocol';
 import { classifyPersistedMatch, GameEngine, type Effect, type EngineOptions } from './engine';
-import type { GameRepository, PersistedMatchState } from './repository';
+import type { MatchCommand, MatchLoad, MatchStore, PersistedMatchState } from './repository';
 
 const T0 = 1_000_000;
 const DEFAULT_CATEGORIES = ['animal', 'food', 'vehicle', 'object', 'place', 'nature'];
 
-function makeEngine(options: EngineOptions = {}): GameEngine {
+class NullStore implements MatchStore {
+	commit(_command: MatchCommand): void {}
+	loadMatch(_matchId: PersistedMatchState['match']['id']): MatchLoad {
+		return { kind: 'missing' };
+	}
+	listActiveMatchIds(): PersistedMatchState['match']['id'][] {
+		return [];
+	}
+	findLatestMatchIdByTokenHash(_tokenHash: string): PersistedMatchState['match']['id'] | null {
+		return null;
+	}
+	close(): void {}
+}
+
+function makeEngine(options: Partial<EngineOptions> = {}): GameEngine {
 	let idCounter = 0;
 	let tokenCounter = 0;
 	return new GameEngine({
 		rng: () => 0,
 		newId: () => `id_${++idCounter}`,
 		newToken: () => `tok_${++tokenCounter}`,
+		repository: new NullStore(),
 		...options
 	});
 }
@@ -62,7 +77,7 @@ function errorCodesFor(effects: Effect[], playerId: PlayerId): string[] {
 	return codes;
 }
 
-function setupPair(options: EngineOptions = {}) {
+function setupPair(options: Partial<EngineOptions> = {}) {
 	const engine = makeEngine(options);
 	const a = engine.connect(undefined, T0);
 	const b = engine.connect(undefined, T0);
@@ -94,43 +109,20 @@ function pointsArray(count: number, x = 0.5, y = 0.5) {
 	return Array.from({ length: count }, () => ({ x, y }));
 }
 
-class CountingRepository implements GameRepository {
-	createStrokeCalls = 0;
-	appendCalls = 0;
-	endCalls = 0;
-	appendPayloadPoints: number[] = [];
-	createStroke(..._args: Parameters<GameRepository['createStroke']>): void {
-		this.createStrokeCalls++;
+class CountingStore implements MatchStore {
+	commands: MatchCommand[] = [];
+	commit(command: MatchCommand): void {
+		this.commands.push(command);
 	}
-	appendStrokePoints(...args: Parameters<GameRepository['appendStrokePoints']>): void {
-		this.appendCalls++;
-		this.appendPayloadPoints.push(args[2].length);
+	loadMatch(): MatchLoad {
+		return { kind: 'missing' };
 	}
-	endStroke(..._args: Parameters<GameRepository['endStroke']>): void {
-		this.endCalls++;
-	}
-	createMatch(..._args: Parameters<GameRepository['createMatch']>): void {}
-	saveMatch(..._args: Parameters<GameRepository['saveMatch']>): void {}
-	saveLabel(..._args: Parameters<GameRepository['saveLabel']>): void {}
-	saveBet(..._args: Parameters<GameRepository['saveBet']>): void {}
-	resolveRound(..._args: Parameters<GameRepository['resolveRound']>): void {}
-	listActiveMatchIds(
-		..._args: Parameters<GameRepository['listActiveMatchIds']>
-	): ReturnType<GameRepository['listActiveMatchIds']> {
+	listActiveMatchIds(): PersistedMatchState['match']['id'][] {
 		return [];
 	}
-	findLatestMatchIdByTokenHash(
-		..._args: Parameters<GameRepository['findLatestMatchIdByTokenHash']>
-	): null {
+	findLatestMatchIdByTokenHash(): PersistedMatchState['match']['id'] | null {
 		return null;
 	}
-	loadMatchState(..._args: Parameters<GameRepository['loadMatchState']>): never {
-		throw new Error('No persisted match');
-	}
-	loadMatchIdentity(..._args: Parameters<GameRepository['loadMatchIdentity']>): null {
-		return null;
-	}
-	abandonMatchById(..._args: Parameters<GameRepository['abandonMatchById']>): void {}
 	close(): void {}
 }
 
@@ -877,7 +869,6 @@ describe('GameEngine scribble privacy and strokes', () => {
 			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'shared' as StrokeId }, T0 + 3300)
 		).toEqual([]);
 
-		// Round 1 reveal ends at T0+73000, when round 2 scribble starts.
 		engine.tick(T0 + 73000);
 		const round2 = engine.connect(tokens.get(roleAId)!, T0 + 73100).snapshot;
 		expect(round2.match!.phase).toBe('round2_scribble');
@@ -1088,7 +1079,7 @@ describe('GameEngine scribble privacy and strokes', () => {
 	});
 
 	it('persists stroke points by append with linear payloads', () => {
-		const repo = new CountingRepository();
+		const repo = new CountingStore();
 		const { engine, roleAId } = setupPair({ repository: repo });
 		engine.tick(T0 + 3000);
 		expect(
@@ -1117,17 +1108,21 @@ describe('GameEngine scribble privacy and strokes', () => {
 			engine.handle(roleAId, { type: 'stroke_end', strokeId: 'lin1' as StrokeId }, now)
 		).toEqual([]);
 
-		expect(repo.createStrokeCalls).toBe(1);
-		expect(repo.appendCalls).toBe(4);
-		expect(repo.endCalls).toBe(1);
-		expect(repo.appendPayloadPoints).toEqual([
+		const strokeStarts = repo.commands.filter((command) => command.type === 'stroke-start');
+		const strokeAppends = repo.commands.filter((command) => command.type === 'stroke-points');
+		const strokeEnds = repo.commands.filter((command) => command.type === 'stroke-end');
+		expect(strokeStarts).toHaveLength(1);
+		expect(strokeAppends).toHaveLength(4);
+		expect(strokeEnds).toHaveLength(1);
+		const appendPayloadPoints = strokeAppends.map((command) => command.points.length);
+		expect(appendPayloadPoints).toEqual([
 			MAX_BATCH_POINTS,
 			MAX_BATCH_POINTS,
 			MAX_BATCH_POINTS,
 			MAX_BATCH_POINTS
 		]);
 		const totalSerialized =
-			repo.appendPayloadPoints.reduce((sum, n) => sum + n, 0) + repo.createStrokeCalls;
+			appendPayloadPoints.reduce((sum, n) => sum + n, 0) + strokeStarts.length;
 		expect(totalSerialized).toBe(1 + 4 * MAX_BATCH_POINTS);
 	});
 

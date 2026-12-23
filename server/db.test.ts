@@ -13,15 +13,15 @@ import {
 	type Snapshot
 } from '../src/lib/protocol';
 import { GameEngine, type Effect, type EngineOptions } from './engine';
-import { openGameRepository, readClip } from './db';
-import type { GameRepository, PersistedMatchState } from './repository';
+import { openClipReader, openMatchStore } from './db';
+import type { MatchCommand, MatchLoad, MatchStore, PersistedMatchState } from './repository';
 
 const T0 = 1_000_000;
 
 function createTempDatabase() {
 	const dir = mkdtempSync(join(tmpdir(), 'doodle-db-'));
 	const path = join(dir, 'doodle-test.db');
-	let repository = openGameRepository(path);
+	let repository = openMatchStore(path);
 	return {
 		path,
 		get repository() {
@@ -31,16 +31,14 @@ function createTempDatabase() {
 			try {
 				repository.close();
 			} catch {
-				// Already closed by a test.
 			}
-			repository = openGameRepository(path);
+			repository = openMatchStore(path);
 			return repository;
 		},
 		dispose() {
 			try {
 				repository.close();
 			} catch {
-				// Already closed by a test.
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
 			}
@@ -57,7 +55,7 @@ function withReadonlyDatabase<T>(path: string, operation: (db: Database) => T): 
 	}
 }
 
-function createGame(repository: GameRepository, options: Partial<EngineOptions> = {}) {
+function createGame(repository: MatchStore, options: Partial<EngineOptions> = {}) {
 	let idCounter = 0;
 	let tokenCounter = 0;
 	let clipCounter = 0;
@@ -105,7 +103,7 @@ function createGame(repository: GameRepository, options: Partial<EngineOptions> 
 }
 
 function createRestartedEngine(
-	repository: GameRepository,
+	repository: MatchStore,
 	options: Partial<EngineOptions> = {}
 ): GameEngine {
 	let idCounter = 0;
@@ -194,51 +192,32 @@ function expectValidEffects(effects: Effect[]): void {
 	}
 }
 
-class FlakyRepository implements GameRepository {
-	failOn: keyof GameRepository | null = null;
+type FailPoint =
+	| MatchCommand['type']
+	| 'loadMatch'
+	| 'listActiveMatchIds'
+	| 'findLatestMatchIdByTokenHash';
 
-	constructor(private readonly inner: GameRepository) {}
+class FlakyStore implements MatchStore {
+	failOn: FailPoint | null = null;
 
-	private guard(name: keyof GameRepository): void {
+	constructor(private readonly inner: MatchStore) {}
+
+	private guard(name: FailPoint): void {
 		if (this.failOn === name) {
 			this.failOn = null;
 			throw new Error('injected repository failure');
 		}
 	}
 
-	createMatch(...args: Parameters<GameRepository['createMatch']>): void {
-		this.guard('createMatch');
-		this.inner.createMatch(...args);
+	commit(command: MatchCommand): void {
+		this.guard(command.type);
+		this.inner.commit(command);
 	}
 
-	saveMatch(...args: Parameters<GameRepository['saveMatch']>): void {
-		this.guard('saveMatch');
-		this.inner.saveMatch(...args);
-	}
-
-	createStroke(...args: Parameters<GameRepository['createStroke']>): void {
-		this.guard('createStroke');
-		this.inner.createStroke(...args);
-	}
-
-	appendStrokePoints(...args: Parameters<GameRepository['appendStrokePoints']>): void {
-		this.guard('appendStrokePoints');
-		this.inner.appendStrokePoints(...args);
-	}
-
-	endStroke(...args: Parameters<GameRepository['endStroke']>): void {
-		this.guard('endStroke');
-		this.inner.endStroke(...args);
-	}
-
-	saveLabel(...args: Parameters<GameRepository['saveLabel']>): void {
-		this.guard('saveLabel');
-		this.inner.saveLabel(...args);
-	}
-
-	saveBet(...args: Parameters<GameRepository['saveBet']>): void {
-		this.guard('saveBet');
-		this.inner.saveBet(...args);
+	loadMatch(matchId: PersistedMatchState['match']['id']): MatchLoad {
+		this.guard('loadMatch');
+		return this.inner.loadMatch(matchId);
 	}
 
 	listActiveMatchIds(): PersistedMatchState['match']['id'][] {
@@ -251,30 +230,6 @@ class FlakyRepository implements GameRepository {
 		return this.inner.findLatestMatchIdByTokenHash(tokenHash);
 	}
 
-	loadMatchState(matchId: PersistedMatchState['match']['id']): PersistedMatchState {
-		this.guard('loadMatchState');
-		return this.inner.loadMatchState(matchId);
-	}
-
-	loadMatchIdentity(matchId: PersistedMatchState['match']['id']) {
-		this.guard('loadMatchIdentity');
-		return this.inner.loadMatchIdentity(matchId);
-	}
-
-	abandonMatchById(
-		matchId: PersistedMatchState['match']['id'],
-		at: number,
-		reason: Parameters<GameRepository['abandonMatchById']>[2]
-	): void {
-		this.guard('abandonMatchById');
-		this.inner.abandonMatchById(matchId, at, reason);
-	}
-
-	resolveRound(...args: Parameters<GameRepository['resolveRound']>): void {
-		this.guard('resolveRound');
-		this.inner.resolveRound(...args);
-	}
-
 	close(): void {
 		this.inner.close();
 	}
@@ -285,7 +240,6 @@ describe('SQLite persistence integration', () => {
 		const temp = createTempDatabase();
 		try {
 			const game = createGame(temp.repository);
-			// The repository owns the SQLite handle; PRAGMA checks inspect that same connection.
 			const internalDb: unknown = Reflect.get(temp.repository, 'db');
 			if (!(internalDb instanceof Database)) throw new Error('Expected SQLite repository database handle');
 			expect(internalDb.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
@@ -314,15 +268,18 @@ describe('SQLite persistence integration', () => {
 			}
 
 			expect(() =>
-				temp.repository.createStroke({
-					matchId: game.matchId,
-					strokeId: 'bad' as never,
-					round: 1,
-					kind: 'scribble',
-					playerId: 'ghost' as PlayerId,
-					firstPoint: { x: 0.5, y: 0.5, t: 0 },
-					startedAt: T0,
-					updatedAt: T0
+				temp.repository.commit({
+					type: 'stroke-start',
+					stroke: {
+						matchId: game.matchId,
+						strokeId: 'bad' as never,
+						round: 1,
+						kind: 'scribble',
+						playerId: 'ghost' as PlayerId,
+						firstPoint: { x: 0.5, y: 0.5, t: 0 },
+						startedAt: T0,
+						updatedAt: T0
+					}
 				})
 			).toThrow();
 		} finally {
@@ -1028,13 +985,13 @@ describe('SQLite persistence integration', () => {
 	it('moves the match to abandoned persistence and surfaces persistence_failed when repository calls fail', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'doodle-db-fail-'));
 		const path = join(dir, 'doodle-test.db');
-		const inner = openGameRepository(path);
-		const flaky = new FlakyRepository(inner);
+		const inner = openMatchStore(path);
+		const flaky = new FlakyStore(inner);
 		try {
 			const game = createGame(flaky);
 			const { engine, roleAId, roleBId, matchId } = game;
 			engine.tick(T0 + 300);
-			flaky.failOn = 'saveLabel';
+			flaky.failOn = 'save-label';
 			const failedSubmit = engine.handle(
 				roleBId,
 				{ type: 'label_submit', label: 'LostLabel' },
@@ -1084,7 +1041,7 @@ describe('SQLite persistence integration', () => {
 			engine.tick(T0 + 1300);
 			engine.handle(game.roleBId, { type: 'label_submit', label: 'Moon' }, T0 + 1350);
 			engine.handle(game.roleAId, { type: 'bet_submit', guess: 'moon' }, T0 + 1360);
-			flaky.failOn = 'resolveRound';
+			flaky.failOn = 'resolve-round';
 			const failedReveal = engine.tick(T0 + 1600);
 			expectValidEffects(failedReveal);
 			const failedSnap = lastSnapshotFor(failedReveal, game.roleAId);
@@ -1239,12 +1196,12 @@ describe('SQLite persistence integration', () => {
 
 	it('abandons without a clip when clip persistence fails at completion', () => {
 		const temp = createTempDatabase();
-		const flaky = new FlakyRepository(temp.repository);
+		const flaky = new FlakyStore(temp.repository);
 		try {
 			const game = createGame(flaky);
 			const { engine, roleAId, roleBId, matchId } = game;
 			engine.tick(T0 + 1500);
-			flaky.failOn = 'saveMatch';
+			flaky.failOn = 'save-match';
 			const toComplete = engine.tick(T0 + 1900);
 			expectValidEffects(toComplete);
 			const completeA = lastSnapshotFor(toComplete, roleAId);
@@ -1367,7 +1324,7 @@ describe('SQLite persistence integration', () => {
 			expect(done.match!.phase).toBe('complete');
 			expect(done.match!.clip).toEqual({ id: 'restart_clip_1' });
 
-			const clip = readClip('restart_clip_1', temp.path);
+			const clip = openClipReader(temp.path).readClip('restart_clip_1');
 			expect(clip).not.toBeNull();
 			expect(clip!.rounds[0]).toMatchObject({
 				scribblerAlias: aliasA,
@@ -1527,11 +1484,12 @@ describe('SQLite persistence integration', () => {
 			expect(match.completedRounds).toHaveLength(2);
 			expect(match.completedRounds.map((round) => round.outcome)).toEqual(['no_label', 'no_label']);
 
-			const clip = readClip(clipId, temp.path);
+			const clipReader = openClipReader(temp.path);
+			const clip = clipReader.readClip(clipId);
 			expect(clip).not.toBeNull();
 			expect(clip!.rounds).toHaveLength(2);
-			expect(readClip('missing', temp.path)).toBeNull();
-			expect(readClip('bad id!', temp.path)).toBeNull();
+			expect(clipReader.readClip('missing')).toBeNull();
+			expect(clipReader.readClip('bad id!')).toBeNull();
 
 			const reconnectB = restarted.connect(game.tokens.get(game.roleBId)!, T0 + 5100);
 			expectValidEffects(reconnectB.effects);
@@ -1593,7 +1551,9 @@ describe('SQLite persistence integration', () => {
 			const activeIds = temp.repository.listActiveMatchIds();
 			expect(activeIds).toHaveLength(1);
 			expect(activeIds[0]).toBe(game.matchId);
-			const active = [temp.repository.loadMatchState(game.matchId)];
+			const loaded = temp.repository.loadMatch(game.matchId);
+			if (loaded.kind !== 'ok') throw new Error('Expected persisted match');
+			const active = [loaded.state];
 			expect(active[0]!.participants.map((participant) => participant.role)).toEqual(['A', 'B']);
 			expect(active[0]!.participants.map((participant) => participant.alias)).toEqual([
 				game.aliasA,
@@ -1620,23 +1580,29 @@ describe('SQLite persistence integration', () => {
 				updatedAt: T0 + 1000
 			};
 			const payload = sampleClipPayload();
-			temp.repository.saveMatch(completed, undefined, {
-				id: 'clip_test' as ClipId,
-				matchId: game.matchId,
-				payload,
-				createdAt: T0 + 1000
+			temp.repository.commit({
+				type: 'save-match',
+				match: completed,
+				clip: {
+					id: 'clip_test' as ClipId,
+					matchId: game.matchId,
+					payload,
+					createdAt: T0 + 1000
+				}
 			});
 
 			expect(temp.repository.listActiveMatchIds()).toEqual([]);
-			const found = temp.repository.loadMatchState(
+			const found = temp.repository.loadMatch(
 				temp.repository.findLatestMatchIdByTokenHash(tokenHashA)!
 			);
-			expect(found?.match.status).toBe('complete');
-			expect(found?.clipId).toBe('clip_test');
-			expect(readClip('clip_test', temp.path)).toEqual(payload);
-			expect(readClip('missing', temp.path)).toBeNull();
-			expect(readClip('bad id!', temp.path)).toBeNull();
-			expect(readClip('clip_test', join(temp.path, 'missing.db'))).toBeNull();
+			if (found.kind !== 'ok') throw new Error('Expected persisted match');
+			expect(found.state.match.status).toBe('complete');
+			expect(found.state.clipId).toBe('clip_test');
+			const reader = openClipReader(temp.path);
+			expect(reader.readClip('clip_test')).toEqual(payload);
+			expect(reader.readClip('missing')).toBeNull();
+			expect(reader.readClip('bad id!')).toBeNull();
+			expect(openClipReader(join(temp.path, 'missing.db')).readClip('clip_test')).toBeNull();
 		} finally {
 			temp.dispose();
 		}

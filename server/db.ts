@@ -21,9 +21,13 @@ import {
 } from '../src/lib/protocol';
 import type {
 	AbandonedReason,
+	ClipReader,
 	CreateParticipantRecord,
-	GameRepository,
+	MatchCommand,
+	MatchIdentity,
+	MatchLoad,
 	MatchStatus,
+	MatchStore,
 	NewStroke,
 	ParticipantRoleRecord,
 	PersistedBet,
@@ -138,7 +142,7 @@ export function resolveDatabasePath(env: NodeJS.ProcessEnv = process.env): strin
 	return raw.trim();
 }
 
-export class SqliteGameRepository implements GameRepository {
+export class SqliteMatchStore implements MatchStore {
 	private readonly db: Database;
 
 	constructor(path: string) {
@@ -163,7 +167,48 @@ export class SqliteGameRepository implements GameRepository {
 		}
 	}
 
-	createMatch(match: PersistedMatch, participants: readonly CreateParticipantRecord[]): void {
+	commit(command: MatchCommand): void {
+		switch (command.type) {
+			case 'create-match':
+				this.createMatch(command.match, command.participants);
+				return;
+			case 'save-match':
+				this.saveMatch(command.match, command.roles, command.clip);
+				return;
+			case 'stroke-start':
+				this.createStroke(command.stroke);
+				return;
+			case 'stroke-points':
+				this.appendStrokePoints(
+					command.matchId,
+					command.strokeId,
+					command.points,
+					command.updatedAt
+				);
+				return;
+			case 'stroke-end':
+				this.endStroke(command.matchId, command.strokeId, command.endedAt);
+				return;
+			case 'save-label':
+				this.saveLabel(command.label);
+				return;
+			case 'save-bet':
+				this.saveBet(command.bet);
+				return;
+			case 'resolve-round':
+				this.resolveRound(command.resolution, command.match, command.roles);
+				return;
+			case 'abandon-match':
+				this.abandonMatchById(command.matchId, command.at, command.reason);
+				return;
+			default: {
+				const unreachable: never = command;
+				throw new Error(`Unhandled match command: ${JSON.stringify(unreachable)}`);
+			}
+		}
+	}
+
+	private createMatch(match: PersistedMatch, participants: readonly CreateParticipantRecord[]): void {
 		if (participants.length !== 2) throw new Error('A match needs exactly two participants');
 		this.transaction(() => {
 			this.run(
@@ -209,7 +254,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	saveMatch(
+	private saveMatch(
 		match: PersistedMatch,
 		roles?: readonly ParticipantRoleRecord[],
 		clip?: PersistedClip
@@ -226,7 +271,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	createStroke(stroke: NewStroke): void {
+	private createStroke(stroke: NewStroke): void {
 		this.transaction(() => {
 			this.run(
 				`INSERT INTO strokes (
@@ -250,7 +295,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	appendStrokePoints(
+	private appendStrokePoints(
 		matchId: MatchId,
 		strokeId: StrokeId,
 		points: readonly StrokePoint[],
@@ -272,7 +317,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	endStroke(matchId: MatchId, strokeId: StrokeId, endedAt: number): void {
+	private endStroke(matchId: MatchId, strokeId: StrokeId, endedAt: number): void {
 		this.transaction(() => {
 			this.run(
 				'UPDATE strokes SET updated_at = ?, ended_at = ? WHERE match_id = ? AND stroke_id = ?',
@@ -281,7 +326,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	saveLabel(label: PersistedLabel): void {
+	private saveLabel(label: PersistedLabel): void {
 		this.transaction(() => {
 			this.run(
 				`INSERT INTO round_results (
@@ -301,7 +346,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	saveBet(bet: PersistedBet): void {
+	private saveBet(bet: PersistedBet): void {
 		this.transaction(() => {
 			this.run(
 				`INSERT INTO bets (
@@ -320,7 +365,7 @@ export class SqliteGameRepository implements GameRepository {
 		});
 	}
 
-	resolveRound(
+	private resolveRound(
 		resolution: PersistedRoundResolution,
 		match: PersistedMatch,
 		roles?: readonly ParticipantRoleRecord[]
@@ -394,75 +439,37 @@ export class SqliteGameRepository implements GameRepository {
 		return row ? (row.id as MatchId) : null;
 	}
 
-	loadMatchIdentity(matchId: MatchId): {
-		match: PersistedMatch;
-		participants: [PersistedParticipantRecord, PersistedParticipantRecord];
-	} | null {
-		const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
-			| MatchRow
-			| null;
-		if (!matchRow) return null;
-		if (!GAME_PHASES.includes(matchRow.phase as GamePhase)) {
-			throw new Error('Invalid persisted phase');
+	loadMatch(matchId: MatchId): MatchLoad {
+		let matchRow: MatchRow | null;
+		try {
+			matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
+				| MatchRow
+				| null;
+		} catch {
+			return { kind: 'corrupt', identity: null };
 		}
-		if (
-			matchRow.status !== 'active' &&
-			matchRow.status !== 'complete' &&
-			matchRow.status !== 'abandoned'
-		) {
-			throw new Error('Invalid persisted match status');
+		if (!matchRow) return { kind: 'missing' };
+		try {
+			return { kind: 'ok', state: this.parseMatchState(matchId, matchRow) };
+		} catch {
+			return { kind: 'corrupt', identity: this.parseMatchIdentity(matchId) };
 		}
-		if (matchRow.round !== 1 && matchRow.round !== 2) {
-			throw new Error('Invalid persisted round');
-		}
-		if (
-			(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
-			(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
-		) {
-			throw new Error('Invalid persisted scribble revealed flags');
-		}
-		const participantRows = this.db
-			.query(
-				`SELECT player_id, alias, role, token_hash
-				 FROM participants WHERE match_id = ? ORDER BY role ASC`
-			)
-			.all(matchId) as ParticipantRow[];
-		if (participantRows.length !== 2) {
-			throw new Error('A match needs exactly two participants');
-		}
-		const participants = participantRows.map(
-			(row): PersistedParticipantRecord => ({
-				playerId: row.player_id as PlayerId,
-				alias: row.alias,
-				role: row.role as RoundRole,
-				tokenHash: row.token_hash
-			})
-		) as [PersistedParticipantRecord, PersistedParticipantRecord];
-		if (!participants.some((participant) => participant.playerId === (matchRow.round1_scribbler_id as PlayerId))) {
-			throw new Error('Persisted round-1 scribbler is not a participant');
-		}
-		const match: PersistedMatch = {
-			id: matchRow.id as MatchId,
-			status: matchRow.status as MatchStatus,
-			phase: matchRow.phase as GamePhase,
-			round: matchRow.round as RoundNumber,
-			round1Category: matchRow.round1_category,
-			round2Category: matchRow.round2_category,
-			phaseStartedAt: matchRow.phase_started_at,
-			phaseDeadline: matchRow.phase_deadline,
-			createdAt: matchRow.created_at,
-			updatedAt: matchRow.updated_at,
-			completedAt: matchRow.completed_at,
-			abandonedAt: matchRow.abandoned_at,
-			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
-			round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
-			round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
-			round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
-		};
-		return { match, participants };
 	}
 
-	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void {
+	private parseMatchIdentity(matchId: MatchId): MatchIdentity | null {
+		try {
+			const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
+				| MatchRow
+				| null;
+			if (!matchRow) return null;
+			const match = parseMatchRow(matchRow);
+			return { match, participants: this.loadParticipants(matchId, match) };
+		} catch {
+			return null;
+		}
+	}
+
+	private abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void {
 		this.run(
 			`UPDATE matches SET
 				status = 'abandoned', phase = 'abandoned', phase_deadline = NULL,
@@ -476,49 +483,10 @@ export class SqliteGameRepository implements GameRepository {
 		this.db.close();
 	}
 
-	loadMatchState(matchId: MatchId): PersistedMatchState {
-		const matchRow = this.db.query('SELECT * FROM matches WHERE id = ?').get(matchId) as
-			| MatchRow
-			| null;
-		if (!matchRow) throw new Error('Match row not found');
-		if (!GAME_PHASES.includes(matchRow.phase as GamePhase)) {
-			throw new Error('Invalid persisted phase');
-		}
-		if (
-			matchRow.status !== 'active' &&
-			matchRow.status !== 'complete' &&
-			matchRow.status !== 'abandoned'
-		) {
-			throw new Error('Invalid persisted match status');
-		}
-		if (matchRow.round !== 1 && matchRow.round !== 2) {
-			throw new Error('Invalid persisted round');
-		}
-		const match: PersistedMatch = {
-			id: matchRow.id as MatchId,
-			status: matchRow.status as MatchStatus,
-			phase: matchRow.phase as GamePhase,
-			round: matchRow.round as RoundNumber,
-			round1Category: matchRow.round1_category,
-			round2Category: matchRow.round2_category,
-			phaseStartedAt: matchRow.phase_started_at,
-			phaseDeadline: matchRow.phase_deadline,
-			createdAt: matchRow.created_at,
-			updatedAt: matchRow.updated_at,
-			completedAt: matchRow.completed_at,
-			abandonedAt: matchRow.abandoned_at,
-			abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
-			round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
-			round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
-			round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
-		};
-		if (
-			(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
-			(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
-		) {
-			throw new Error('Invalid persisted scribble revealed flags');
-		}
-
+	private loadParticipants(
+		matchId: MatchId,
+		match: PersistedMatch
+	): [PersistedParticipantRecord, PersistedParticipantRecord] {
 		const participantRows = this.db
 			.query(
 				`SELECT player_id, alias, role, token_hash
@@ -539,6 +507,12 @@ export class SqliteGameRepository implements GameRepository {
 		if (!participants.some((participant) => participant.playerId === match.round1ScribblerId)) {
 			throw new Error('Persisted round-1 scribbler is not a participant');
 		}
+		return participants;
+	}
+
+	private parseMatchState(matchId: MatchId, matchRow: MatchRow): PersistedMatchState {
+		const match = parseMatchRow(matchRow);
+		const participants = this.loadParticipants(matchId, match);
 
 		const strokeRows = this.db
 			.query(
@@ -752,6 +726,46 @@ interface MatchRow {
 	round2_scribble_revealed: number;
 }
 
+function parseMatchRow(matchRow: MatchRow): PersistedMatch {
+	if (!GAME_PHASES.includes(matchRow.phase as GamePhase)) {
+		throw new Error('Invalid persisted phase');
+	}
+	if (
+		matchRow.status !== 'active' &&
+		matchRow.status !== 'complete' &&
+		matchRow.status !== 'abandoned'
+	) {
+		throw new Error('Invalid persisted match status');
+	}
+	if (matchRow.round !== 1 && matchRow.round !== 2) {
+		throw new Error('Invalid persisted round');
+	}
+	if (
+		(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
+		(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
+	) {
+		throw new Error('Invalid persisted scribble revealed flags');
+	}
+	return {
+		id: matchRow.id as MatchId,
+		status: matchRow.status as MatchStatus,
+		phase: matchRow.phase as GamePhase,
+		round: matchRow.round as RoundNumber,
+		round1Category: matchRow.round1_category,
+		round2Category: matchRow.round2_category,
+		phaseStartedAt: matchRow.phase_started_at,
+		phaseDeadline: matchRow.phase_deadline,
+		createdAt: matchRow.created_at,
+		updatedAt: matchRow.updated_at,
+		completedAt: matchRow.completed_at,
+		abandonedAt: matchRow.abandoned_at,
+		abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
+		round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
+		round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
+		round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
+	};
+}
+
 interface ParticipantRow {
 	player_id: string;
 	alias: string;
@@ -789,31 +803,35 @@ interface BetRow {
 	submitted_at: number | null;
 }
 
-export function openGameRepository(path: string = resolveDatabasePath()): SqliteGameRepository {
-	return new SqliteGameRepository(path);
+export function openMatchStore(path: string = resolveDatabasePath()): MatchStore {
+	return new SqliteMatchStore(path);
 }
 
-export function readClip(
-	clipId: string,
-	path: string = resolveDatabasePath()
-): ClipPayload | null {
-	if (!isClipId(clipId)) return null;
-	let db: Database | null = null;
-	try {
-		db = new Database(path, { readonly: true });
-		db.run('PRAGMA busy_timeout = 5000');
-		const row = db.query('SELECT payload_json FROM clips WHERE id = ?').get(clipId) as {
-			payload_json: string;
-		} | null;
-		if (!row) return null;
-		return parseClipPayload(row.payload_json);
-	} catch {
-		return null;
-	} finally {
+export class SqliteClipReader implements ClipReader {
+	constructor(private readonly path: string = resolveDatabasePath()) {}
+
+	readClip(clipId: string): ClipPayload | null {
+		if (!isClipId(clipId)) return null;
+		let db: Database | null = null;
 		try {
-			db?.close();
+			db = new Database(this.path, { readonly: true });
+			db.run('PRAGMA busy_timeout = 5000');
+			const row = db.query('SELECT payload_json FROM clips WHERE id = ?').get(clipId) as {
+				payload_json: string;
+			} | null;
+			if (!row) return null;
+			return parseClipPayload(row.payload_json);
 		} catch {
-			// Ignore close errors for a best-effort public read.
+			return null;
+		} finally {
+			try {
+				db?.close();
+			} catch {
+			}
 		}
 	}
+}
+
+export function openClipReader(path: string = resolveDatabasePath()): ClipReader {
+	return new SqliteClipReader(path);
 }

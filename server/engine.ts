@@ -27,8 +27,9 @@ import {
 import type {
 	AbandonedReason,
 	CreateParticipantRecord,
-	GameRepository,
+	MatchCommand,
 	MatchStatus,
+	MatchStore,
 	ParticipantRoleRecord,
 	PersistedBet,
 	PersistedClip,
@@ -60,7 +61,7 @@ export interface EngineOptions {
 	newId?: () => string;
 	newToken?: () => string;
 	newClipId?: () => string;
-	repository?: GameRepository;
+	repository: MatchStore;
 }
 
 export type Effect = { target: PlayerId; message: ServerMessage };
@@ -205,31 +206,6 @@ interface MatchState {
 	abandonedReason: AbandonedReason | null;
 }
 
-const NOOP_REPOSITORY: GameRepository = {
-	createMatch() {},
-	saveMatch() {},
-	createStroke() {},
-	appendStrokePoints() {},
-	endStroke() {},
-	saveLabel() {},
-	saveBet() {},
-	resolveRound() {},
-	listActiveMatchIds() {
-		return [];
-	},
-	findLatestMatchIdByTokenHash() {
-		return null;
-	},
-	loadMatchState() {
-		throw new Error('No persisted match');
-	},
-	loadMatchIdentity() {
-		return null;
-	},
-	abandonMatchById() {},
-	close() {}
-};
-
 function isTerminalPhase(phase: GamePhase): boolean {
 	return phase === 'complete' || phase === 'abandoned';
 }
@@ -286,7 +262,7 @@ export class GameEngine {
 	private readonly newId: () => string;
 	private readonly newToken: () => string;
 	private readonly newClipId: () => string;
-	private readonly repository: GameRepository;
+	private readonly repository: MatchStore;
 
 	private readonly players = new Map<PlayerId, PlayerState>();
 	private readonly playersByTokenHash = new Map<string, PlayerId>();
@@ -294,7 +270,7 @@ export class GameEngine {
 	private readonly queue: PlayerId[] = [];
 	private revision = 0;
 
-	constructor(options: EngineOptions = {}) {
+	constructor(options: EngineOptions) {
 		this.readyMs = options.readyMs ?? 3000;
 		this.scribbleMs = options.scribbleMs ?? 15000;
 		this.drawMs = options.drawMs ?? 45000;
@@ -306,7 +282,7 @@ export class GameEngine {
 		this.newId = options.newId ?? (() => globalThis.crypto.randomUUID());
 		this.newToken = options.newToken ?? (() => globalThis.crypto.randomUUID());
 		this.newClipId = options.newClipId ?? (() => globalThis.crypto.randomUUID());
-		this.repository = options.repository ?? NOOP_REPOSITORY;
+		this.repository = options.repository;
 	}
 
 	connect(
@@ -467,22 +443,16 @@ export class GameEngine {
 		restoreDeadIntoMemory: boolean,
 		tokenHash?: string
 	): void {
+		const loaded = this.repository.loadMatch(id);
+		if (loaded.kind === 'missing') return;
 		let state: PersistedMatchState;
-		try {
-			state = this.repository.loadMatchState(id);
-		} catch {
+		if (loaded.kind === 'corrupt') {
 			try {
-				this.repository.abandonMatchById(id, now, 'persistence');
+				this.repository.commit({ type: 'abandon-match', matchId: id, at: now, reason: 'persistence' });
 			} catch {
-				// Best-effort abandonment; never let one match block the rest.
 			}
 			if (!restoreDeadIntoMemory || tokenHash === undefined) return;
-			let identity: ReturnType<GameRepository['loadMatchIdentity']>;
-			try {
-				identity = this.repository.loadMatchIdentity(id);
-			} catch {
-				return;
-			}
+			const identity = loaded.identity;
 			if (!identity) return;
 			state = {
 				match: this.abandonedMatch(identity.match, now, 'persistence'),
@@ -509,16 +479,15 @@ export class GameEngine {
 			try {
 				this.restoreMatchState(state, now, tokenHash);
 			} catch {
-				// Unreadable identity behaves as no match.
 			}
 			return;
 		}
+		state = loaded.state;
 		const verdict = classifyPersistedMatch(state, now);
 		if (verdict === 'abandon-persistence') {
 			try {
-				this.repository.abandonMatchById(id, now, 'persistence');
+				this.repository.commit({ type: 'abandon-match', matchId: id, at: now, reason: 'persistence' });
 			} catch {
-				// Still report abandoned when the caller restores dead matches.
 			}
 			if (!restoreDeadIntoMemory) return;
 			state = { ...state, match: this.abandonedMatch(state.match, now, 'persistence') };
@@ -526,12 +495,10 @@ export class GameEngine {
 			try {
 				this.closeOpenStrokes(state);
 			} catch {
-				// Still report abandoned when the caller restores dead matches.
 			}
 			try {
 				this.persistAbandonedState(state, now, 'disconnect');
 			} catch {
-				// Best-effort persistence of the sweep.
 			}
 			if (!restoreDeadIntoMemory) return;
 			state = { ...state, match: this.abandonedMatch(state.match, now, 'disconnect') };
@@ -539,13 +506,11 @@ export class GameEngine {
 			try {
 				this.closeOpenStrokes(state);
 			} catch {
-				// Open strokes stay flagged by their persisted endedAt; restore proceeds.
 			}
 		}
 		try {
 			this.restoreMatchState(state, now, tokenHash);
 		} catch {
-			// Unreadable restored state behaves as no match.
 		}
 	}
 
@@ -661,8 +626,9 @@ export class GameEngine {
 			endedAt: null
 		};
 		if (
-			!this.persistOrAbandon(match, now, effects, () =>
-				this.repository.createStroke({
+			!this.persistOrAbandon(match, now, effects, {
+				type: 'stroke-start',
+				stroke: {
 					matchId: match.id,
 					strokeId,
 					round: match.round,
@@ -671,8 +637,8 @@ export class GameEngine {
 					firstPoint: clonePoint(point),
 					startedAt: meta.startedAt,
 					updatedAt: meta.updatedAt
-				})
-			)
+				}
+			})
 		) {
 			return;
 		}
@@ -737,9 +703,13 @@ export class GameEngine {
 			return;
 		}
 		if (
-			!this.persistOrAbandon(match, now, effects, () =>
-				this.repository.appendStrokePoints(match.id, active.id, points, now)
-			)
+			!this.persistOrAbandon(match, now, effects, {
+				type: 'stroke-points',
+				matchId: match.id,
+				strokeId: active.id,
+				points,
+				updatedAt: now
+			})
 		) {
 			return;
 		}
@@ -782,9 +752,12 @@ export class GameEngine {
 			return;
 		}
 		if (
-			!this.persistOrAbandon(match, now, effects, () =>
-				this.repository.endStroke(match.id, strokeId, now)
-			)
+			!this.persistOrAbandon(match, now, effects, {
+				type: 'stroke-end',
+				matchId: match.id,
+				strokeId,
+				endedAt: now
+			})
 		) {
 			return;
 		}
@@ -846,10 +819,14 @@ export class GameEngine {
 			normalized: validated.normalized,
 			submittedAt: now
 		};
-		const ok =
+		const ok = this.persistOrAbandon(
+			match,
+			now,
+			effects,
 			kind === 'label'
-				? this.persistOrAbandon(match, now, effects, () =>
-						this.repository.saveLabel({
+				? {
+						type: 'save-label',
+						label: {
 							matchId: match.id,
 							round: match.round,
 							category: match.category,
@@ -857,18 +834,20 @@ export class GameEngine {
 							text: submission.text,
 							normalizedText: submission.normalized,
 							submittedAt: submission.submittedAt
-						})
-					)
-				: this.persistOrAbandon(match, now, effects, () =>
-						this.repository.saveBet({
+						}
+					}
+				: {
+						type: 'save-bet',
+						bet: {
 							matchId: match.id,
 							round: match.round,
 							playerId: player.id,
 							guess: submission.text,
 							normalizedGuess: submission.normalized,
 							submittedAt: submission.submittedAt
-						})
-					);
+						}
+					}
+		);
 		if (!ok) return;
 		if (kind === 'label') match.labels[slot] = submission;
 		else match.bets[slot] = submission;
@@ -965,9 +944,11 @@ export class GameEngine {
 			];
 			const persisted = this.persistedMatch(match);
 			if (
-				!this.persistOrAbandon(match, now, effects, () =>
-					this.repository.createMatch(persisted, participants)
-				)
+				!this.persistOrAbandon(match, now, effects, {
+					type: 'create-match',
+					match: persisted,
+					participants
+				})
 			) {
 				continue;
 			}
@@ -1072,9 +1053,12 @@ export class GameEngine {
 		if (reveal !== null) {
 			const currentReveal = reveal;
 			if (
-				!this.persistOrAbandon(match, now, effects, () =>
-					this.repository.resolveRound(currentReveal.resolution, persisted, roles)
-				)
+				!this.persistOrAbandon(match, now, effects, {
+					type: 'resolve-round',
+					resolution: currentReveal.resolution,
+					match: persisted,
+					roles
+				})
 			) {
 				return false;
 			}
@@ -1082,27 +1066,30 @@ export class GameEngine {
 			return true;
 		}
 		if (next === 'complete') {
-			let clipId: ClipId | null = null;
-			const ok = this.persistOrAbandon(match, now, effects, () => {
-				const clip: PersistedClip = {
-					id: this.newClipId() as ClipId,
-					matchId: match.id,
-					payload: buildMatchClip(match, match.round1ScribblerId, {
-						scribbleMs: this.scribbleMs,
-						drawMs: this.drawMs
-					}),
-					createdAt: startAt
-				};
-				this.repository.saveMatch(persisted, roles, clip);
-				clipId = clip.id;
+			const clip: PersistedClip = {
+				id: this.newClipId() as ClipId,
+				matchId: match.id,
+				payload: buildMatchClip(match, match.round1ScribblerId, {
+					scribbleMs: this.scribbleMs,
+					drawMs: this.drawMs
+				}),
+				createdAt: startAt
+			};
+			const ok = this.persistOrAbandon(match, now, effects, {
+				type: 'save-match',
+				match: persisted,
+				roles,
+				clip
 			});
 			if (!ok) return false;
-			match.clipId = clipId!;
+			match.clipId = clip.id;
 			return true;
 		}
-		return this.persistOrAbandon(match, now, effects, () =>
-			this.repository.saveMatch(persisted, roles)
-		);
+		return this.persistOrAbandon(match, now, effects, {
+			type: 'save-match',
+			match: persisted,
+			roles
+		});
 	}
 
 	private abandonMatch(
@@ -1122,9 +1109,11 @@ export class GameEngine {
 		match.activeStroke = null;
 		this.revision++;
 		const persisted = this.persistedMatch(match);
-		return this.persistOrAbandon(match, now, effects, () =>
-			this.repository.saveMatch(persisted, this.roleRecords(match))
-		);
+		return this.persistOrAbandon(match, now, effects, {
+			type: 'save-match',
+			match: persisted,
+			roles: this.roleRecords(match)
+		});
 	}
 
 	private buildRoundResolution(
@@ -1170,9 +1159,12 @@ export class GameEngine {
 			match.activeStroke = null;
 			return true;
 		}
-		const ok = this.persistOrAbandon(match, now, effects, () =>
-			this.repository.endStroke(match.id, active.id, at)
-		);
+		const ok = this.persistOrAbandon(match, now, effects, {
+			type: 'stroke-end',
+			matchId: match.id,
+			strokeId: active.id,
+			endedAt: at
+		});
 		if (ok) {
 			meta.updatedAt = at;
 			meta.endedAt = at;
@@ -1186,10 +1178,10 @@ export class GameEngine {
 		match: MatchState,
 		now: number,
 		effects: Effect[],
-		operation: () => void
+		command: MatchCommand
 	): boolean {
 		try {
-			operation();
+			this.repository.commit(command);
 			return true;
 		} catch {
 			this.failPersistence(match, now, effects);
@@ -1211,9 +1203,12 @@ export class GameEngine {
 			this.pushError(playerId, 'persistence_failed', 'Could not save game state', effects);
 		}
 		try {
-			this.repository.saveMatch(this.persistedMatch(match), this.roleRecords(match));
+			this.repository.commit({
+				type: 'save-match',
+				match: this.persistedMatch(match),
+				roles: this.roleRecords(match)
+			});
 		} catch {
-			// Best-effort cleanup only; the match is already abandoned in memory.
 		}
 	}
 
@@ -1516,7 +1511,12 @@ export class GameEngine {
 	private closeOpenStrokes(state: PersistedMatchState): void {
 		for (const persisted of state.strokes) {
 			if (persisted.endedAt !== null) continue;
-			this.repository.endStroke(persisted.matchId, persisted.stroke.id, persisted.updatedAt);
+			this.repository.commit({
+				type: 'stroke-end',
+				matchId: persisted.matchId,
+				strokeId: persisted.stroke.id,
+				endedAt: persisted.updatedAt
+			});
 			persisted.endedAt = persisted.updatedAt;
 		}
 	}
@@ -1543,7 +1543,10 @@ export class GameEngine {
 		now: number,
 		reason: AbandonedReason
 	): void {
-		this.repository.saveMatch(this.abandonedMatch(state.match, now, reason));
+		this.repository.commit({
+			type: 'save-match',
+			match: this.abandonedMatch(state.match, now, reason)
+		});
 	}
 
 	private removeFromQueue(playerId: PlayerId): boolean {

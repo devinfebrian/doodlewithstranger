@@ -8,7 +8,7 @@ import {
 	type ServerErrorCode,
 	type ServerMessage
 } from '../src/lib/protocol';
-import { openGameRepository, resolveDatabasePath } from './db';
+import { openMatchStore, resolveDatabasePath } from './db';
 import { GameEngine, type Effect } from './engine';
 
 const HELLO_TIMEOUT_MS = 5000;
@@ -60,7 +60,7 @@ function isOriginAllowed(origin: string | null): boolean {
 const host = process.env.DOODLE_HOST?.trim() || DEFAULT_HOST;
 const port = readPort();
 
-const repository = openGameRepository(resolveDatabasePath());
+const repository = openMatchStore(resolveDatabasePath());
 const engine = new GameEngine({ repository });
 engine.recover(Date.now());
 const playerSockets = new Map<PlayerId, ServerWebSocket<SocketState>>();
@@ -255,7 +255,6 @@ function shutdown(): void {
 		try {
 			repository.close();
 		} catch {
-			// Nothing else can persist once shutdown is underway.
 		} finally {
 			process.exit(code);
 		}

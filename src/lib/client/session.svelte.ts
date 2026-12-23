@@ -171,7 +171,6 @@ export class GameSession {
 			try {
 				socket.close(1000, 'client closed');
 			} catch {
-				// already closing
 			}
 		}
 	}
@@ -383,7 +382,6 @@ export class GameSession {
 			try {
 				socket.close(1002, 'protocol mismatch');
 			} catch {
-				// already closing
 			}
 		}
 	}
