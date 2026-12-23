@@ -396,7 +396,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			.poll(() => nonBackgroundPixels(pageScribbler), { timeout: 3_000 })
 			.toBeGreaterThan(watcherAfterReconnect + 200);
 
-		// Round 1 draw submissions: role-specific controls, privacy before reveal, normalization.
 		await expect(gameScribbler).toHaveAttribute('data-phase', 'round1_draw');
 		await expect(gameFinisher).toHaveAttribute('data-phase', 'round1_draw');
 
@@ -454,7 +453,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageScribbler, '06-round1-submitted-scribbler')
 		]);
 
-		// Round 1 reveal.
 		await expect(gameA).toHaveAttribute('data-phase', 'round1_reveal', { timeout: 60_000 });
 		await expect(gameB).toHaveAttribute('data-phase', 'round1_reveal');
 		await expectReveal(pageFinisher, {
@@ -478,7 +476,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageB, '07-round1-reveal-b')
 		]);
 
-		// Round 2: roles swap, new category, reset submissions, new label/guess, privacy.
 		await expect(gameA).toHaveAttribute('data-phase', 'round2_scribble', { timeout: 15_000 });
 		await expect(gameB).toHaveAttribute('data-phase', 'round2_scribble');
 
@@ -610,7 +607,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageRound2Scribbler, '08-round2-draw-scribbler')
 		]);
 
-		// Round 2 reveal.
 		await expect(gameA).toHaveAttribute('data-phase', 'round2_reveal', { timeout: 60_000 });
 		await expect(gameB).toHaveAttribute('data-phase', 'round2_reveal');
 		await expectReveal(pageRound2Finisher, {
@@ -634,7 +630,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageB, '09-round2-reveal-b')
 		]);
 
-		// Complete: both round summaries, no numeric score, no inputs.
 		await expect(gameA).toHaveAttribute('data-phase', 'complete', { timeout: 15_000 });
 		await expect(gameB).toHaveAttribute('data-phase', 'complete');
 		for (const page of [pageA, pageB]) {
@@ -665,7 +660,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageB, '10-complete-b')
 		]);
 
-		// Clip sharing and public replay page.
 		const clipHrefs = await Promise.all([
 			pageA.getByTestId('clip-link').getAttribute('href'),
 			pageB.getByTestId('clip-link').getAttribute('href')
@@ -738,7 +732,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			await clipContext.close();
 		}
 
-		// Play again: new match id, matched phase, roles/aliases recorded.
 		await Promise.all([
 			pageA.getByTestId('play-again-button').click(),
 			pageB.getByTestId('play-again-button').click()
@@ -766,7 +759,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageB, '11-play-again-b')
 		]);
 
-		// Second match, round 1 draw: only the label is submitted, so reveal is no_bet.
 		await expect(gameA).toHaveAttribute('data-phase', 'round1_scribble', { timeout: 8_000 });
 		await expect(gameB).toHaveAttribute('data-phase', 'round1_scribble');
 		await expect(gameA).toHaveAttribute('data-phase', 'round1_draw', { timeout: 22_000 });
@@ -830,7 +822,6 @@ test('two isolated browser contexts play a full match with labels, bets, reveal,
 			screenshot(pageB, '13-nobet-reveal-b')
 		]);
 
-		// Evidence for SQLite verification against observed browser state.
 		const browserState = {
 			match1: {
 				id: match1Id,

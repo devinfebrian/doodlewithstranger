@@ -149,7 +149,6 @@
 		try {
 			el.setPointerCapture(event.pointerId);
 		} catch {
-			// pointer capture is best effort; moves over the canvas still draw
 		}
 	}
 

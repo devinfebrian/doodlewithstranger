@@ -129,30 +129,55 @@ export interface PersistedMatchState {
 	clipId: ClipId | null;
 }
 
-export interface GameRepository {
-	createMatch(match: PersistedMatch, participants: readonly CreateParticipantRecord[]): void;
-	saveMatch(
-		match: PersistedMatch,
-		roles?: readonly ParticipantRoleRecord[],
-		clip?: PersistedClip
-	): void;
-	createStroke(stroke: NewStroke): void;
-	appendStrokePoints(matchId: MatchId, strokeId: StrokeId, points: readonly StrokePoint[], updatedAt: number): void;
-	endStroke(matchId: MatchId, strokeId: StrokeId, endedAt: number): void;
-	saveLabel(label: PersistedLabel): void;
-	saveBet(bet: PersistedBet): void;
-	resolveRound(
-		resolution: PersistedRoundResolution,
-		match: PersistedMatch,
-		roles?: readonly ParticipantRoleRecord[]
-	): void;
+export interface MatchIdentity {
+	match: PersistedMatch;
+	participants: [PersistedParticipantRecord, PersistedParticipantRecord];
+}
+
+export type MatchCommand =
+	| {
+			type: 'create-match';
+			match: PersistedMatch;
+			participants: readonly CreateParticipantRecord[];
+	  }
+	| {
+			type: 'save-match';
+			match: PersistedMatch;
+			roles?: readonly ParticipantRoleRecord[];
+			clip?: PersistedClip;
+	  }
+	| { type: 'stroke-start'; stroke: NewStroke }
+	| {
+			type: 'stroke-points';
+			matchId: MatchId;
+			strokeId: StrokeId;
+			points: readonly StrokePoint[];
+			updatedAt: number;
+	  }
+	| { type: 'stroke-end'; matchId: MatchId; strokeId: StrokeId; endedAt: number }
+	| { type: 'save-label'; label: PersistedLabel }
+	| { type: 'save-bet'; bet: PersistedBet }
+	| {
+			type: 'resolve-round';
+			resolution: PersistedRoundResolution;
+			match: PersistedMatch;
+			roles?: readonly ParticipantRoleRecord[];
+	  }
+	| { type: 'abandon-match'; matchId: MatchId; at: number; reason: AbandonedReason };
+
+export type MatchLoad =
+	| { kind: 'ok'; state: PersistedMatchState }
+	| { kind: 'missing' }
+	| { kind: 'corrupt'; identity: MatchIdentity | null };
+
+export interface MatchStore {
+	commit(command: MatchCommand): void;
+	loadMatch(matchId: MatchId): MatchLoad;
 	listActiveMatchIds(): MatchId[];
 	findLatestMatchIdByTokenHash(tokenHash: string): MatchId | null;
-	loadMatchState(matchId: MatchId): PersistedMatchState;
-	loadMatchIdentity(matchId: MatchId): {
-		match: PersistedMatch;
-		participants: [PersistedParticipantRecord, PersistedParticipantRecord];
-	} | null;
-	abandonMatchById(matchId: MatchId, at: number, reason: AbandonedReason): void;
 	close(): void;
+}
+
+export interface ClipReader {
+	readClip(clipId: string): ClipPayload | null;
 }

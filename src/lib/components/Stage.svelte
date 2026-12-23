@@ -115,7 +115,6 @@
 				shareStatus = 'Link copied';
 				return;
 			} catch {
-				// fall through to native share
 			}
 		}
 
