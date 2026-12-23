@@ -1,5 +1,4 @@
 import type {
-	ClipId,
 	GamePhase,
 	MatchId,
 	PlayerId,
@@ -10,8 +9,7 @@ import type {
 	StrokePoint,
 	StrokeView
 } from '../src/lib/protocol';
-import type { AbandonedReason } from './repository';
-import type { SubmissionState } from './submissions';
+import type { AbandonedReason, MatchOrigin } from './repository';
 
 export interface StrokeMeta {
 	playerId: PlayerId;
@@ -20,8 +18,23 @@ export interface StrokeMeta {
 	endedAt: number | null;
 }
 
+export interface GuessEntry {
+	playerId: PlayerId;
+	text: string;
+	normalized: string;
+	at: number;
+	correct: boolean;
+}
+
+export interface ChatEntry {
+	playerId: PlayerId;
+	text: string;
+	at: number;
+}
+
 export interface MatchState {
 	id: MatchId;
+	origin: MatchOrigin;
 	players: [PlayerId, PlayerId];
 	roles: Map<PlayerId, RoundRole>;
 	aliases: Map<PlayerId, string>;
@@ -29,25 +42,29 @@ export interface MatchState {
 	round: RoundNumber;
 	round1Category: string;
 	round2Category: string;
+	round1Prompt: string;
+	round2Prompt: string;
 	category: string;
+	prompt: string;
 	phaseStartedAt: number | null;
 	phaseDeadline: number | null;
 	createdAt: number;
 	updatedAt: number;
 	completedAt: number | null;
 	abandonedAt: number | null;
-	round1ScribblerId: PlayerId;
+	abandonedReason: AbandonedReason | null;
 	round1Strokes: StrokeView[];
 	round2Strokes: StrokeView[];
 	roundPointCounts: [number, number];
-	scribbleRevealed: [boolean, boolean];
 	strokeMeta: Map<StrokeId, StrokeMeta>;
 	activeStroke: StrokeView | null;
-	labels: [SubmissionState | null, SubmissionState | null];
-	bets: [SubmissionState | null, SubmissionState | null];
+	guesses: [GuessEntry[], GuessEntry[]];
 	results: [RoundResultView | null, RoundResultView | null];
-	clipId: ClipId | null;
-	abandonedReason: AbandonedReason | null;
+	chat: ChatEntry[];
+	nextReady: Set<PlayerId>;
+	rematchReady: Set<PlayerId>;
+	lastGuessAt: Map<PlayerId, number>;
+	lastChatAt: Map<PlayerId, number>;
 }
 
 export function clonePoint(point: StrokePoint): StrokePoint {

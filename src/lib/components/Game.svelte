@@ -3,6 +3,12 @@
 	import Lobby from './Lobby.svelte';
 	import Stage from './Stage.svelte';
 
+	interface Props {
+		inviteRoomId?: string | null;
+	}
+
+	let { inviteRoomId = null }: Props = $props();
+
 	const CONNECTION_LABELS: Record<ConnectionStatus, string> = {
 		connecting: 'Connecting',
 		online: 'Online',
@@ -13,7 +19,7 @@
 	let session = $state<GameSession | null>(null);
 
 	$effect(() => {
-		const created = new GameSession();
+		const created = new GameSession({ inviteRoomId });
 		session = created;
 		return () => {
 			created.destroy();

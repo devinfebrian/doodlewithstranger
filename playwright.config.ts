@@ -1,7 +1,7 @@
 import { defineConfig } from '@playwright/test';
 
 const APP_PORT = 4173;
-const GAME_PORT = 8787;
+const GAME_PORT = 8797;
 const HOST = '127.0.0.1';
 const reuseExistingServer = process.env.DOODLE_REUSE_SERVERS === '1';
 
@@ -26,6 +26,7 @@ export default defineConfig({
 			env: {
 				DOODLE_PORT: String(GAME_PORT),
 				DOODLE_HOST: HOST,
+				DOODLE_ALLOWED_ORIGINS: `http://${HOST}:${APP_PORT}`,
 				DOODLE_DB_PATH: '.verify/doodle-verify.db'
 			},
 			url: `http://${HOST}:${GAME_PORT}/health`,
