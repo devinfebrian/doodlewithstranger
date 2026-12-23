@@ -4,9 +4,7 @@ import {
 	MAX_LABEL_LENGTH,
 	MAX_SUBMISSION_RAW_LENGTH,
 	type PlayerId,
-	type RoundNumber,
-	type RoundOutcome,
-	type RoundResultView
+	type RoundOutcome
 } from '../src/lib/protocol';
 
 export type SubmissionKind = 'label' | 'bet';
@@ -41,20 +39,4 @@ export function resolveOutcome(
 	if (label === null) return 'no_label';
 	if (bet === null) return 'no_bet';
 	return answersMatch(label.text, bet.text) ? 'correct' : 'incorrect';
-}
-
-export function toRoundResultView(
-	round: RoundNumber,
-	category: string,
-	label: SubmissionState | null,
-	bet: SubmissionState | null,
-	outcome: RoundOutcome
-): RoundResultView {
-	return {
-		round,
-		category,
-		label: label?.text ?? null,
-		guess: bet?.text ?? null,
-		outcome
-	};
 }

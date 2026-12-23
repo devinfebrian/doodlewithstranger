@@ -41,14 +41,21 @@ import type {
 	PersistedRoundResolution
 } from './repository';
 import {
+	type MatchState,
+	type StrokeMeta,
+	clonePoint,
+	cloneStroke,
+	opponentOf,
+	roundStrokes
+} from './match-state';
+import {
 	resolveOutcome,
-	toRoundResultView,
 	validateSubmission,
 	type SubmissionKind,
 	type SubmissionState
 } from './submissions';
 import { buildMatchClip } from './clips';
-import { buildMatchView, clonePoint, cloneStroke, opponentOf, roundStrokes } from './views';
+import { buildMatchView, toRoundResultView } from './views';
 
 export interface EngineOptions {
 	readyMs?: number;
@@ -167,43 +174,6 @@ interface PlayerState {
 	matchId: MatchId | null;
 	online: boolean;
 	offlineUntil: number | null;
-}
-
-interface StrokeMeta {
-	playerId: PlayerId;
-	startedAt: number;
-	updatedAt: number;
-	endedAt: number | null;
-}
-
-interface MatchState {
-	id: MatchId;
-	players: [PlayerId, PlayerId];
-	roles: Map<PlayerId, RoundRole>;
-	aliases: Map<PlayerId, string>;
-	phase: GamePhase;
-	round: RoundNumber;
-	round1Category: string;
-	round2Category: string;
-	category: string;
-	phaseStartedAt: number | null;
-	phaseDeadline: number | null;
-	createdAt: number;
-	updatedAt: number;
-	completedAt: number | null;
-	abandonedAt: number | null;
-	round1ScribblerId: PlayerId;
-	round1Strokes: StrokeView[];
-	round2Strokes: StrokeView[];
-	roundPointCounts: [number, number];
-	scribbleRevealed: [boolean, boolean];
-	strokeMeta: Map<StrokeId, StrokeMeta>;
-	activeStroke: StrokeView | null;
-	labels: [SubmissionState | null, SubmissionState | null];
-	bets: [SubmissionState | null, SubmissionState | null];
-	results: [RoundResultView | null, RoundResultView | null];
-	clipId: ClipId | null;
-	abandonedReason: AbandonedReason | null;
 }
 
 function isTerminalPhase(phase: GamePhase): boolean {
