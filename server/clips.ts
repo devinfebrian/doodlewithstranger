@@ -4,15 +4,8 @@ import type {
 	RoundResultView,
 	StrokeView
 } from '../src/lib/protocol';
-import { cloneStroke, opponentOf } from './views';
-
-export interface ClipSource {
-	players: [PlayerId, PlayerId];
-	aliases: Map<PlayerId, string>;
-	round1Strokes: readonly StrokeView[];
-	round2Strokes: readonly StrokeView[];
-	results: [RoundResultView | null, RoundResultView | null];
-}
+import type { MatchState } from './match-state';
+import { cloneStroke, opponentOf } from './match-state';
 
 export interface ClipDurations {
 	scribbleMs: number;
@@ -20,7 +13,7 @@ export interface ClipDurations {
 }
 
 export function buildMatchClip(
-	source: ClipSource,
+	source: MatchState,
 	round1ScribblerId: PlayerId,
 	durations: ClipDurations
 ): ClipPayload {

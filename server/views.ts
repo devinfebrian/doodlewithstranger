@@ -1,53 +1,16 @@
 import {
 	drawKindForPhase,
-	type ClipId,
-	type GamePhase,
-	type MatchId,
 	type MatchView,
 	type PlayerId,
 	type RoundNumber,
+	type RoundOutcome,
 	type RoundResultView,
-	type RoundRole,
 	type SelfSubmissionView,
-	type StrokePoint,
 	type StrokeView
 } from '../src/lib/protocol';
-import type { AbandonedReason } from './repository';
+import type { MatchState } from './match-state';
+import { cloneStroke, opponentOf, roundStrokes } from './match-state';
 import type { SubmissionState } from './submissions';
-
-export interface MatchViewState {
-	id: MatchId;
-	phase: GamePhase;
-	round: RoundNumber;
-	category: string;
-	phaseStartedAt: number | null;
-	phaseDeadline: number | null;
-	aliases: Map<PlayerId, string>;
-	roles: Map<PlayerId, RoundRole>;
-	players: [PlayerId, PlayerId];
-	round1Strokes: StrokeView[];
-	round2Strokes: StrokeView[];
-	round1ScribblerId: PlayerId;
-	scribbleRevealed: [boolean, boolean];
-	labels: [SubmissionState | null, SubmissionState | null];
-	bets: [SubmissionState | null, SubmissionState | null];
-	results: [RoundResultView | null, RoundResultView | null];
-	clipId: ClipId | null;
-	abandonedReason: AbandonedReason | null;
-}
-
-export function clonePoint(point: StrokePoint): StrokePoint {
-	return { x: point.x, y: point.y, t: point.t };
-}
-
-export function cloneStroke(stroke: StrokeView): StrokeView {
-	return {
-		id: stroke.id,
-		round: stroke.round,
-		kind: stroke.kind,
-		points: stroke.points.map(clonePoint)
-	};
-}
 
 function cloneRoundResult(result: RoundResultView): RoundResultView {
 	return {
@@ -59,20 +22,23 @@ function cloneRoundResult(result: RoundResultView): RoundResultView {
 	};
 }
 
-export function opponentOf(
-	players: readonly [PlayerId, PlayerId],
-	playerId: PlayerId
-): PlayerId {
-	return players[0] === playerId ? players[1] : players[0];
+export function toRoundResultView(
+	round: RoundNumber,
+	category: string,
+	label: SubmissionState | null,
+	bet: SubmissionState | null,
+	outcome: RoundOutcome
+): RoundResultView {
+	return {
+		round,
+		category,
+		label: label?.text ?? null,
+		guess: bet?.text ?? null,
+		outcome
+	};
 }
 
-export function roundStrokes(
-	match: Pick<MatchViewState, 'round' | 'round1Strokes' | 'round2Strokes'>
-): StrokeView[] {
-	return match.round === 1 ? match.round1Strokes : match.round2Strokes;
-}
-
-export function visibleStrokes(state: MatchViewState, viewerId: PlayerId): StrokeView[] {
+export function visibleStrokes(state: MatchState, viewerId: PlayerId): StrokeView[] {
 	const strokes = roundStrokes(state);
 	const slot = state.round - 1;
 	const kind = drawKindForPhase(state.phase);
@@ -87,7 +53,7 @@ export function visibleStrokes(state: MatchViewState, viewerId: PlayerId): Strok
 }
 
 export function buildMatchView(
-	state: MatchViewState,
+	state: MatchState,
 	viewerId: PlayerId,
 	viewerCanDraw: boolean,
 	opponentOnline: boolean
