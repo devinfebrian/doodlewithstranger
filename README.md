@@ -1,20 +1,16 @@
 # Doodle
 
-A two-player anonymous drawing game. One player scribbles for 15 seconds from a category hint. The other turns the marks into a drawing for 45 seconds. Roles swap for round 2.
-
-This repository currently contains **Increment 3**. Two browser contexts queue, get paired under anonymous aliases, receive roles and a category, draw with live strokes under server-authoritative timers, and reconnect after a reload. During each draw phase the Finisher submits one label and the Scribbler submits one guess (bet); both stay private until reveal, where the round resolves as `correct`, `incorrect`, `no_label`, or `no_bet`. Complete shows both round summaries, offers Play again, and creates one immutable shareable clip at `/clips/<clipId>`: an animated two-round replay with roles, aliases, categories, labels, guesses, and outcomes, containing no tokens, player IDs, or match IDs. Matches, participants, strokes, round results, bets, and clips persist to SQLite. A server restart resumes active matches whose current phase deadline is still in the future, sweeps expired active matches to `abandoned`/`disconnect`, and lazily restores persisted terminal matches on reconnect.
-
-**Status:** Increment 3 is implemented and verified on 2026-12-21: static check clean, unit/integration tests passing, and the full browser + isolated SQLite evidence run passing with all required evidence files including the clip replay page.
+A two-player anonymous drawing and guessing game. One player is the Drawer and sees a hidden category and prompt; the other is the Guesser and types guesses while the drawing streams in live. After the round, both chat over the finished canvas and guesses, then swap roles for round two. Complete offers a rematch or a fresh queue.
 
 ## Stack
 
 - SvelteKit 3, Svelte 5 runes, TypeScript, Vite, `@sveltejs/adapter-bun`
 - Bun 1.5 native `Bun.serve` WebSocket server in a separate process
-- `bun:sqlite` persistence behind the `GameRepository` port (`server/repository.ts`, `server/db.ts`)
+- `bun:sqlite` persistence behind the `MatchStore` port (`server/repository.ts`, `server/db.ts`)
 - Valibot schemas in `src/lib/protocol.ts` as the single wire contract
 - Canvas 2D with normalized 0..1 pointer coordinates
-- Clip contract in `src/lib/clip.ts`; the SvelteKit `/clips/[clipId]` route reads the shared SQLite database read-only through `readClip`
-- Vitest for server engine, SQLite, normalization, and protocol tests; Playwright for two-context browser proof
+- Hardcoded prompt bank in `server/prompts.ts` (6 categories, 20 prompts each)
+- Vitest for engine, SQLite, normalization, and protocol tests; Playwright for two-context browser tests
 
 ## Run locally
 
@@ -30,7 +26,7 @@ Start the game server (terminal 1):
 bun --bun run server
 ```
 
-It listens on `http://127.0.0.1:8787`, WebSocket at `/ws`, health at `/health`. On first start it creates the SQLite database at `data/doodle.db` (override with `DOODLE_DB_PATH`) with WAL, foreign keys, and a 5000 ms busy timeout. Startup also runs boot recovery: live matches with future deadlines are restored for a 15-second reconnect window, and expired active matches are swept to `abandoned`/`disconnect`.
+It listens on `http://127.0.0.1:8788`, WebSocket at `/ws`, health at `/health`. On first start it creates the SQLite database at `data/doodle.db` (override with `DOODLE_DB_PATH`). If an old schema is detected, the game tables are dropped, recreated, and the reset is logged.
 
 Start the app (terminal 2):
 
@@ -38,29 +34,25 @@ Start the app (terminal 2):
 bun --bun run dev
 ```
 
-Open the printed URL in two separate browser contexts or private windows and press **Find a player** in both.
-
-The app and game server must resolve the same `DOODLE_DB_PATH` so the app can serve `/clips/<clipId>` from the game database. Local defaults already match (`data/doodle.db`); set the variable on both processes when overriding it.
+Open the printed URL in two separate browser contexts or private windows and press **Find a player** in both, or press **Play with a friend** and open the generated invite link in the other context.
 
 Production build and run:
 
 ```sh
 bun --bun run build
-PORT=4173 HOST=127.0.0.1 PUBLIC_GAME_WS_URL=ws://127.0.0.1:8787/ws DOODLE_DB_PATH=data/doodle.db bun ./build
+PORT=4173 HOST=127.0.0.1 PUBLIC_GAME_WS_URL=ws://127.0.0.1:8788/ws DOODLE_DB_PATH=data/doodle.db bun ./build
 ```
 
 ## Environment
 
 | Variable | Default | Used by |
 | --- | --- | --- |
-| `DOODLE_PORT` | `8787` | game server |
+| `DOODLE_PORT` | `8788` | game server |
 | `DOODLE_HOST` | `127.0.0.1` | game server |
 | `DOODLE_ALLOWED_ORIGINS` | unset: localhost origins allowed | game server origin check |
-| `DOODLE_DB_PATH` | `data/doodle.db` | game server SQLite path; app server `readClip` path (must match) |
-| `PUBLIC_GAME_WS_URL` | `ws(s)://<location.hostname>:8787/ws` | browser client |
+| `DOODLE_DB_PATH` | `data/doodle.db` | game server SQLite path |
+| `PUBLIC_GAME_WS_URL` | `ws(s)://<location.hostname>:8788/ws` | browser client |
 | `PORT` / `HOST` | `3000` / Bun default | built SvelteKit server |
-
-In this harness, prefix `bunx` calls with `env -u BUN_OPTIONS`; the harness preload makes `bunx` hang. Normal terminals do not need that.
 
 ## Checks
 
@@ -70,22 +62,21 @@ bun --bun run test:unit --run
 bun --bun run test:e2e
 ```
 
-`test:e2e` starts both the game server and the production app build on fixed local ports, then runs a real-time two-context test. The full browser + isolated-database evidence run is `bun .cursor/skills/verify-doodle/scripts/run-verification.ts` (about four minutes plus build; the verified Increment 3 run took 3.8 minutes; prefix with `env -u BUN_OPTIONS` in this harness).
+`test:e2e` starts both the game server and the production app build on local ports, then runs two-context browser tests for the full two-round flow, reveal tabs/chat, rematch, and private invite links.
 
 ## Game rules
 
-- Phases: `matched` (3s ready beat), `round1_scribble` (15s), `round1_draw` (45s), `round1_reveal` (10s), then round 2 with roles swapped, then `complete`.
-- Roles are assigned by the server. Round role `A` is the scribbler, `B` is the finisher.
-- During scribble, the finisher's canvas is locked and blank and receives no strokes. At draw start the scribble is revealed to both.
-- During draw, the finisher draws and the scribbler watches live strokes, locked.
-- During draw, the finisher submits one label and the scribbler submits one guess (bet). Both are immutable after submission, must be 1 to 40 characters after trimming, and must normalize to a non-empty answer (punctuation-only text is rejected). Both stay private until reveal.
-- Labels and guesses are compared with one shared exact-match normalization: Unicode NFKC, trim, lowercase, collapse internal whitespace to one space, and strip leading/trailing Unicode punctuation. Plurals and internal punctuation remain distinct.
-- At the draw deadline the round resolves as `no_label` (takes precedence, even when a bet was placed), `no_bet` (a label was submitted), `correct`, or `incorrect`. Reveal shows the drawing, category, label, guess, and outcome; `complete` shows both round summaries with no numeric score and offers Play again.
-- On completion the server atomically stores one immutable clip for the match and exposes `clip: { id }` to both seats. The unlisted `/clips/<clipId>` page publicly replays both rounds over 5.5 seconds (1.5s scribble, 4s finish per round) with an explicit Replay control; it honors `prefers-reduced-motion` by rendering final frames immediately and is marked `noindex`.
-- Complete offers `Open clip` and `Share clip`. Share copies the absolute `/clips/<clipId>` URL to the clipboard and falls back to native share, with a visible status message.
-- Reconnect uses an opaque token in `sessionStorage`. A player offline longer than 15 seconds abandons the match. Phase clocks never pause.
-- On server restart, active matches with a future current-phase deadline resume (open strokes are closed at their last update time; recovered seats get 15 seconds from boot to reconnect). Active matches whose deadline already passed are swept to `abandoned` with reason `disconnect`. Persisted completed/abandoned matches are restored lazily when their player reconnects, so result screens survive a restart.
-- Matches, participants (aliases, roles, SHA-256 token hashes), strokes, round results, bets, and clips persist to SQLite. A persistence failure moves the match to `abandoned` with reason `persistence` and shows a `persistence_failed` error; a failed completion leaves no clip row and exposes no clip ID.
-- No names, no chat, and no account system in this increment.
-
-Architecture notes and product decisions are in [`docs/decisions.md`](docs/decisions.md); the game state machine through Increment 3 is mapped in [`docs/statechart.md`](docs/statechart.md).
+- Phases: `matched` (3s ready beat), `round1_draw` (60s), `round1_reveal` (untimed), `round2_draw` (60s), `complete` (untimed), `abandoned`.
+- Roles swap between rounds. Role `A` is the current Drawer; role `B` is the current Guesser.
+- The Drawer sees the category and prompt during ready and draw. The Guesser sees the category and live drawing, and never sees the prompt before reveal.
+- Prompts come from the hardcoded bank using the engine RNG. Rounds use distinct categories and prompts; a rematch never repeats prompts from the previous match.
+- Guesses are exact matches through the shared `normalizeAnswer` helper. Wrong guesses stream to both players; during draw each snapshot carries the latest 8 guesses. Input is at most 32 characters, at most one guess every 500ms, and has no per-round count cap. A correct guess ends the round immediately; the deadline ends it as not guessed.
+- Guesses are memory-only. They are cleared for the next round and lost on server restart. Only the round prompt, result, time used, and attempt count are persisted.
+- Reveal and complete use one page with Canvas, Guesses, and Chat tabs. The result banner stays visible across tabs. The Guesses tab shows the full ordered round history; Chat shows unread counts while on another tab.
+- Chat is available only during reveal and complete, at most 200 characters and one message per second. It is ephemeral: never persisted, logged, or clipped, and cleared when the next round or a new match starts.
+- In round 1 reveal both players press Next round; each sees when the other is ready. If the opponent disconnects, `Opponent reconnecting…` is shown, the button becomes **Find a new player**, and the match abandons after the 15s grace, or immediately if the remaining player requeues.
+- Complete always shows **Rematch** and **Find a new player**. Rematch requires both players and starts a fresh match for the same pair with fresh roles, categories, prompts, and cleared canvas, guesses, and chat. **Find a new player** leaves immediately and queues; the opponent's Rematch is disabled.
+- **Find a player** uses the public queue. **Play with a friend** creates a single-use private room link that lives while the inviter stays online; the inviter can copy, share, or cancel it. Used or closed links show **Room unavailable** with a route back to the lobby.
+- Reconnect uses an opaque token in `sessionStorage`. Active draw matches restore on reconnect. A server restart during an active reveal abandons the match. Completed matches restore lazily with ephemeral guesses and chat cleared.
+- Matches, participants (aliases, roles, SHA-256 token hashes), strokes, and round results persist to SQLite. A persistence failure moves the match to `abandoned` with reason `persistence`.
+- No accounts and no names beyond generated aliases.

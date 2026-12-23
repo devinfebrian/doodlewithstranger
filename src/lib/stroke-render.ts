@@ -3,8 +3,7 @@ import type { DrawKind, StrokePoint } from './protocol';
 export const LOGICAL_CANVAS_SIZE = 1000;
 
 export const STROKE_STYLES: Record<DrawKind, { color: string; width: number }> = {
-	scribble: { color: '#8a8072', width: 16 },
-	finish: { color: '#1c1916', width: 12 }
+	draw: { color: '#1c1916', width: 14 }
 };
 
 export interface RenderableStroke {
