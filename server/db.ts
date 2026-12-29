@@ -2,65 +2,70 @@ import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import * as v from 'valibot';
-import { parseClipPayload, type ClipPayload } from '../src/lib/clip';
 import {
+	ABANDONED_REASONS,
 	GAME_PHASES,
 	MAX_POINTS_PER_STROKE,
 	StrokePointSchema,
-	isClipId,
-	type ClipId,
 	type DrawKind,
 	type GamePhase,
 	type MatchId,
 	type PlayerId,
 	type RoundNumber,
-	type RoundOutcome,
 	type RoundRole,
 	type StrokeId,
 	type StrokePoint
 } from '../src/lib/protocol';
 import type {
 	AbandonedReason,
-	ClipReader,
+	AggregateMatchMetrics,
 	CreateParticipantRecord,
 	MatchCommand,
 	MatchIdentity,
 	MatchLoad,
+	MatchOrigin,
 	MatchStatus,
 	MatchStore,
 	NewStroke,
 	ParticipantRoleRecord,
-	PersistedBet,
-	PersistedClip,
-	PersistedLabel,
 	PersistedMatch,
 	PersistedMatchState,
 	PersistedParticipantRecord,
 	PersistedRoundRecord,
-	PersistedRoundResolution,
+	PersistedRoundResult,
 	PersistedStroke
 } from './repository';
 
 export const DEFAULT_DATABASE_PATH = 'data/doodle.db';
+const SCHEMA_VERSION = 3;
+const LEGACY_TABLES = [
+	'stroke_batches',
+	'strokes',
+	'round_results',
+	'bets',
+	'clips',
+	'participants',
+	'matches'
+];
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS matches (
 	id TEXT PRIMARY KEY,
 	status TEXT NOT NULL CHECK (status IN ('active', 'complete', 'abandoned')),
+	origin TEXT NOT NULL CHECK (origin IN ('queue', 'invite', 'rematch')),
 	phase TEXT NOT NULL,
 	round INTEGER NOT NULL CHECK (round IN (1, 2)),
 	round1_category TEXT NOT NULL,
 	round2_category TEXT NOT NULL,
+	round1_prompt TEXT NOT NULL,
+	round2_prompt TEXT NOT NULL,
 	phase_started_at INTEGER,
 	phase_deadline INTEGER,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	completed_at INTEGER,
 	abandoned_at INTEGER,
-	abandoned_reason TEXT CHECK (abandoned_reason IN ('disconnect', 'persistence')),
-	round1_scribbler_id TEXT NOT NULL,
-	round1_scribble_revealed INTEGER NOT NULL CHECK (round1_scribble_revealed IN (0, 1)),
-	round2_scribble_revealed INTEGER NOT NULL CHECK (round2_scribble_revealed IN (0, 1))
+	abandoned_reason TEXT CHECK (abandoned_reason IN ('disconnect', 'persistence'))
 );
 
 CREATE TABLE IF NOT EXISTS participants (
@@ -77,7 +82,7 @@ CREATE TABLE IF NOT EXISTS strokes (
 	match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
 	stroke_id TEXT NOT NULL,
 	round INTEGER NOT NULL CHECK (round IN (1, 2)),
-	kind TEXT NOT NULL CHECK (kind IN ('scribble', 'finish')),
+	kind TEXT NOT NULL CHECK (kind IN ('draw')),
 	player_id TEXT NOT NULL,
 	started_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
@@ -99,40 +104,15 @@ CREATE TABLE IF NOT EXISTS round_results (
 	match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
 	round INTEGER NOT NULL CHECK (round IN (1, 2)),
 	category TEXT NOT NULL,
-	label_player_id TEXT,
-	label_text TEXT,
-	label_normalized TEXT,
-	label_submitted_at INTEGER,
-	bet_player_id TEXT,
-	outcome TEXT CHECK (outcome IN ('correct', 'incorrect', 'no_label', 'no_bet')),
-	resolved_at INTEGER,
-	PRIMARY KEY (match_id, round),
-	FOREIGN KEY (match_id, label_player_id) REFERENCES participants(match_id, player_id),
-	FOREIGN KEY (match_id, bet_player_id) REFERENCES participants(match_id, player_id)
-);
-
-CREATE TABLE IF NOT EXISTS bets (
-	match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
-	round INTEGER NOT NULL CHECK (round IN (1, 2)),
-	player_id TEXT NOT NULL,
-	guess_text TEXT,
-	guess_normalized TEXT,
-	outcome TEXT CHECK (outcome IN ('correct', 'incorrect', 'no_label', 'no_bet')),
-	submitted_at INTEGER,
-	resolved_at INTEGER,
-	PRIMARY KEY (match_id, round, player_id),
-	FOREIGN KEY (match_id, player_id) REFERENCES participants(match_id, player_id)
-);
-
-CREATE TABLE IF NOT EXISTS clips (
-	id TEXT PRIMARY KEY,
-	match_id TEXT NOT NULL UNIQUE REFERENCES matches(id) ON DELETE CASCADE,
-	payload_json TEXT NOT NULL,
-	created_at INTEGER NOT NULL
+	prompt TEXT NOT NULL,
+	guessed INTEGER NOT NULL CHECK (guessed IN (0, 1)),
+	time_ms INTEGER NOT NULL,
+	attempts INTEGER NOT NULL,
+	resolved_at INTEGER NOT NULL,
+	PRIMARY KEY (match_id, round)
 );
 
 CREATE INDEX IF NOT EXISTS idx_strokes_match_round ON strokes(match_id, round);
-CREATE INDEX IF NOT EXISTS idx_bets_match_round ON bets(match_id, round);
 CREATE INDEX IF NOT EXISTS idx_participants_token_hash ON participants(token_hash);
 `;
 
@@ -151,20 +131,22 @@ export class SqliteMatchStore implements MatchStore {
 		this.db.run('PRAGMA journal_mode = WAL');
 		this.db.run('PRAGMA foreign_keys = ON');
 		this.db.run('PRAGMA busy_timeout = 5000');
-		this.db.exec(SCHEMA);
-		const columns = this.db.query('PRAGMA table_info(matches)').all() as Array<{ name: string }>;
-		const names = new Set(columns.map((column) => column.name));
-		for (const required of [
-			'round1_scribbler_id',
-			'round1_scribble_revealed',
-			'round2_scribble_revealed'
-		]) {
-			if (!names.has(required)) {
-				throw new Error(
-					'Legacy doodle database schema: matches table is missing restore-fact columns. Delete the database file and restart.'
-				);
+		this.resetLegacySchema();
+	}
+
+	private resetLegacySchema(): void {
+		const versionRow = this.db.query('PRAGMA user_version').get() as { user_version: number };
+		const tables = this.db
+			.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+			.all() as Array<{ name: string }>;
+		if (versionRow.user_version !== SCHEMA_VERSION && tables.length > 0) {
+			for (const table of LEGACY_TABLES) {
+				this.db.exec(`DROP TABLE IF EXISTS ${table}`);
 			}
+			console.warn('[doodle] cleared old doodle database data');
 		}
+		this.db.exec(SCHEMA);
+		this.db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 	}
 
 	commit(command: MatchCommand): void {
@@ -173,7 +155,7 @@ export class SqliteMatchStore implements MatchStore {
 				this.createMatch(command.match, command.participants);
 				return;
 			case 'save-match':
-				this.saveMatch(command.match, command.roles, command.clip);
+				this.saveMatch(command.match, command.roles);
 				return;
 			case 'stroke-start':
 				this.createStroke(command.stroke);
@@ -188,12 +170,6 @@ export class SqliteMatchStore implements MatchStore {
 				return;
 			case 'stroke-end':
 				this.endStroke(command.matchId, command.strokeId, command.endedAt);
-				return;
-			case 'save-label':
-				this.saveLabel(command.label);
-				return;
-			case 'save-bet':
-				this.saveBet(command.bet);
 				return;
 			case 'resolve-round':
 				this.resolveRound(command.resolution, command.match, command.roles);
@@ -213,28 +189,27 @@ export class SqliteMatchStore implements MatchStore {
 		this.transaction(() => {
 			this.run(
 				`INSERT INTO matches (
-					id, status, phase, round, round1_category, round2_category,
-					phase_started_at, phase_deadline, created_at, updated_at,
-					completed_at, abandoned_at, abandoned_reason,
-					round1_scribbler_id, round1_scribble_revealed, round2_scribble_revealed
+					id, status, origin, phase, round, round1_category, round2_category,
+					round1_prompt, round2_prompt, phase_started_at, phase_deadline,
+					created_at, updated_at, completed_at, abandoned_at, abandoned_reason
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					match.id,
 					match.status,
+					match.origin,
 					match.phase,
 					match.round,
 					match.round1Category,
 					match.round2Category,
+					match.round1Prompt,
+					match.round2Prompt,
 					match.phaseStartedAt,
 					match.phaseDeadline,
 					match.createdAt,
 					match.updatedAt,
 					match.completedAt,
 					match.abandonedAt,
-					match.abandonedReason,
-					match.round1ScribblerId,
-					match.round1ScribbleRevealed ? 1 : 0,
-					match.round2ScribbleRevealed ? 1 : 0
+					match.abandonedReason
 				]
 			);
 			for (const participant of participants) {
@@ -254,20 +229,10 @@ export class SqliteMatchStore implements MatchStore {
 		});
 	}
 
-	private saveMatch(
-		match: PersistedMatch,
-		roles?: readonly ParticipantRoleRecord[],
-		clip?: PersistedClip
-	): void {
+	private saveMatch(match: PersistedMatch, roles?: readonly ParticipantRoleRecord[]): void {
 		this.transaction(() => {
 			this.writeMatch(match);
 			if (roles) this.writeRoles(match.id, roles);
-			if (clip) {
-				this.run(
-					`INSERT INTO clips (id, match_id, payload_json, created_at) VALUES (?, ?, ?, ?)`,
-					[clip.id, clip.matchId, JSON.stringify(clip.payload), clip.createdAt]
-				);
-			}
 		});
 	}
 
@@ -303,7 +268,9 @@ export class SqliteMatchStore implements MatchStore {
 	): void {
 		this.transaction(() => {
 			const row = this.db
-				.query('SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq FROM stroke_batches WHERE match_id = ? AND stroke_id = ?')
+				.query(
+					'SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq FROM stroke_batches WHERE match_id = ? AND stroke_id = ?'
+				)
 				.get(matchId, strokeId) as { next_seq: number };
 			this.run(
 				'INSERT INTO stroke_batches (match_id, stroke_id, seq, points_json) VALUES (?, ?, ?, ?)',
@@ -326,47 +293,8 @@ export class SqliteMatchStore implements MatchStore {
 		});
 	}
 
-	private saveLabel(label: PersistedLabel): void {
-		this.transaction(() => {
-			this.run(
-				`INSERT INTO round_results (
-					match_id, round, category, label_player_id, label_text,
-					label_normalized, label_submitted_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				[
-					label.matchId,
-					label.round,
-					label.category,
-					label.playerId,
-					label.text,
-					label.normalizedText,
-					label.submittedAt
-				]
-			);
-		});
-	}
-
-	private saveBet(bet: PersistedBet): void {
-		this.transaction(() => {
-			this.run(
-				`INSERT INTO bets (
-					match_id, round, player_id, guess_text, guess_normalized,
-					outcome, submitted_at, resolved_at
-				) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)`,
-				[
-					bet.matchId,
-					bet.round,
-					bet.playerId,
-					bet.guess,
-					bet.normalizedGuess,
-					bet.submittedAt
-				]
-			);
-		});
-	}
-
 	private resolveRound(
-		resolution: PersistedRoundResolution,
+		resolution: PersistedRoundResult,
 		match: PersistedMatch,
 		roles?: readonly ParticipantRoleRecord[]
 	): void {
@@ -375,48 +303,46 @@ export class SqliteMatchStore implements MatchStore {
 			if (roles) this.writeRoles(match.id, roles);
 			this.run(
 				`INSERT INTO round_results (
-					match_id, round, category, label_player_id, label_text,
-					label_normalized, label_submitted_at, bet_player_id, outcome, resolved_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					match_id, round, category, prompt, guessed, time_ms, attempts, resolved_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(match_id, round) DO UPDATE SET
 					category = excluded.category,
-					label_player_id = excluded.label_player_id,
-					label_text = excluded.label_text,
-					label_normalized = excluded.label_normalized,
-					label_submitted_at = excluded.label_submitted_at,
-					bet_player_id = excluded.bet_player_id,
-					outcome = excluded.outcome,
+					prompt = excluded.prompt,
+					guessed = excluded.guessed,
+					time_ms = excluded.time_ms,
+					attempts = excluded.attempts,
 					resolved_at = excluded.resolved_at`,
 				[
 					resolution.matchId,
 					resolution.round,
 					resolution.category,
-					resolution.labelPlayerId,
-					resolution.labelText,
-					resolution.labelNormalized,
-					resolution.labelSubmittedAt,
-					resolution.betPlayerId,
-					resolution.outcome,
-					resolution.resolvedAt
-				]
-			);
-			this.run(
-				`INSERT INTO bets (
-					match_id, round, player_id, guess_text, guess_normalized,
-					outcome, submitted_at, resolved_at
-				) VALUES (?, ?, ?, NULL, NULL, ?, NULL, ?)
-				ON CONFLICT(match_id, round, player_id) DO UPDATE SET
-					outcome = excluded.outcome,
-					resolved_at = excluded.resolved_at`,
-				[
-					resolution.matchId,
-					resolution.round,
-					resolution.betPlayerId,
-					resolution.outcome,
+					resolution.prompt,
+					resolution.guessed ? 1 : 0,
+					resolution.timeMs,
+					resolution.attempts,
 					resolution.resolvedAt
 				]
 			);
 		});
+	}
+
+	metrics(): AggregateMatchMetrics {
+		const row = this.db
+			.query(
+				`SELECT
+					COALESCE(SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END), 0) AS completed,
+					COALESCE(SUM(CASE WHEN status = 'abandoned' THEN 1 ELSE 0 END), 0) AS abandoned,
+					COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+					COALESCE(SUM(CASE WHEN origin = 'rematch' THEN 1 ELSE 0 END), 0) AS rematches
+				 FROM matches`
+			)
+			.get() as { completed: number; abandoned: number; active: number; rematches: number };
+		return {
+			completedMatches: row.completed,
+			abandonedMatches: row.abandoned,
+			activeMatches: row.active,
+			rematches: row.rematches
+		};
 	}
 
 	listActiveMatchIds(): MatchId[] {
@@ -463,7 +389,7 @@ export class SqliteMatchStore implements MatchStore {
 				| null;
 			if (!matchRow) return null;
 			const match = parseMatchRow(matchRow);
-			return { match, participants: this.loadParticipants(matchId, match) };
+			return { match, participants: this.loadParticipants(matchId) };
 		} catch {
 			return null;
 		}
@@ -484,19 +410,18 @@ export class SqliteMatchStore implements MatchStore {
 	}
 
 	private loadParticipants(
-		matchId: MatchId,
-		match: PersistedMatch
+		matchId: MatchId
 	): [PersistedParticipantRecord, PersistedParticipantRecord] {
-		const participantRows = this.db
+		const rows = this.db
 			.query(
 				`SELECT player_id, alias, role, token_hash
 				 FROM participants WHERE match_id = ? ORDER BY role ASC`
 			)
 			.all(matchId) as ParticipantRow[];
-		if (participantRows.length !== 2) {
+		if (rows.length !== 2) {
 			throw new Error('A match needs exactly two participants');
 		}
-		const participants = participantRows.map(
+		const participants = rows.map(
 			(row): PersistedParticipantRecord => ({
 				playerId: row.player_id as PlayerId,
 				alias: row.alias,
@@ -504,15 +429,18 @@ export class SqliteMatchStore implements MatchStore {
 				tokenHash: row.token_hash
 			})
 		) as [PersistedParticipantRecord, PersistedParticipantRecord];
-		if (!participants.some((participant) => participant.playerId === match.round1ScribblerId)) {
-			throw new Error('Persisted round-1 scribbler is not a participant');
+		if (participants[0].playerId === participants[1].playerId) {
+			throw new Error('Duplicate participant');
+		}
+		if (participants[0].role === participants[1].role) {
+			throw new Error('Participants need opposite roles');
 		}
 		return participants;
 	}
 
 	private parseMatchState(matchId: MatchId, matchRow: MatchRow): PersistedMatchState {
 		const match = parseMatchRow(matchRow);
-		const participants = this.loadParticipants(matchId, match);
+		const participants = this.loadParticipants(matchId);
 
 		const strokeRows = this.db
 			.query(
@@ -550,6 +478,7 @@ export class SqliteMatchStore implements MatchStore {
 		const strokes: PersistedStroke[] = strokeRows.map((row) => {
 			const points = pointsByStroke.get(row.stroke_id);
 			if (!points) throw new Error('Stroke has no point batches');
+			if (row.kind !== 'draw') throw new Error('Invalid stroke kind');
 			return {
 				matchId,
 				stroke: {
@@ -566,89 +495,37 @@ export class SqliteMatchStore implements MatchStore {
 		});
 
 		const resultRows = this.db
-			.query('SELECT * FROM round_results WHERE match_id = ? ORDER BY round ASC')
+			.query('SELECT * FROM round_results WHERE match_id = ?')
 			.all(matchId) as RoundResultRow[];
-		const betRows = this.db
-			.query('SELECT * FROM bets WHERE match_id = ? ORDER BY round ASC')
-			.all(matchId) as BetRow[];
 		const rounds = ([1, 2] as const).map((round): PersistedRoundRecord => {
 			const category = round === 1 ? match.round1Category : match.round2Category;
-			const result = resultRows.find((row) => row.round === round) ?? null;
-			const betRow = betRows.find((row) => row.round === round) ?? null;
-
-			let label: PersistedLabel | null = null;
-			if (result && result.label_text !== null) {
-				if (
-					result.label_player_id === null ||
-					result.label_normalized === null ||
-					result.label_submitted_at === null
-				) {
-					throw new Error('Incomplete persisted label');
-				}
-				label = {
-					matchId,
-					round,
-					category,
-					playerId: result.label_player_id as PlayerId,
-					text: result.label_text,
-					normalizedText: result.label_normalized,
-					submittedAt: result.label_submitted_at
-				};
+			const prompt = round === 1 ? match.round1Prompt : match.round2Prompt;
+			const row = resultRows.find((item) => item.round === round) ?? null;
+			if (!row) return { round, category, prompt, result: null };
+			if (
+				(row.guessed !== 0 && row.guessed !== 1) ||
+				!Number.isInteger(row.time_ms) ||
+				row.time_ms < 0 ||
+				!Number.isInteger(row.attempts) ||
+				row.attempts < 0 ||
+				typeof row.resolved_at !== 'number'
+			) {
+				throw new Error('Invalid persisted round result');
 			}
-
-			let bet: PersistedBet | null = null;
-			if (betRow && betRow.guess_text !== null) {
-				if (
-					betRow.guess_normalized === null ||
-					betRow.submitted_at === null ||
-					!betRow.player_id
-				) {
-					throw new Error('Incomplete persisted bet');
-				}
-				bet = {
-					matchId,
-					round,
-					playerId: betRow.player_id as PlayerId,
-					guess: betRow.guess_text,
-					normalizedGuess: betRow.guess_normalized,
-					submittedAt: betRow.submitted_at
-				};
-			}
-
-			let resolution: PersistedRoundResolution | null = null;
-			if (result && result.outcome !== null && result.resolved_at !== null) {
-				if (result.bet_player_id === null) {
-					throw new Error('Resolved round missing bet player');
-				}
-				resolution = {
-					matchId,
-					round,
-					category,
-					labelPlayerId: result.label_player_id as PlayerId | null,
-					labelText: result.label_text,
-					labelNormalized: result.label_normalized,
-					labelSubmittedAt: result.label_submitted_at,
-					betPlayerId: result.bet_player_id as PlayerId,
-					outcome: result.outcome as RoundOutcome,
-					resolvedAt: result.resolved_at
-				};
-			} else if (result && (result.outcome !== null || result.resolved_at !== null)) {
-				throw new Error('Incomplete persisted round resolution');
-			}
-
-			return { round, category, label, bet, resolution };
+			const result: PersistedRoundResult = {
+				matchId,
+				round,
+				category: row.category,
+				prompt: row.prompt,
+				guessed: row.guessed === 1,
+				timeMs: row.time_ms,
+				attempts: row.attempts,
+				resolvedAt: row.resolved_at
+			};
+			return { round, category, prompt, result };
 		}) as [PersistedRoundRecord, PersistedRoundRecord];
 
-		const clipRow = this.db.query('SELECT id FROM clips WHERE match_id = ?').get(matchId) as
-			| { id: string }
-			| null;
-		return {
-			match,
-			participants,
-			strokes,
-			rounds,
-			clipId: clipRow ? (clipRow.id as ClipId) : null
-		};
+		return { match, participants, strokes, rounds };
 	}
 
 	private writeMatch(match: PersistedMatch): void {
@@ -656,9 +533,8 @@ export class SqliteMatchStore implements MatchStore {
 			.query(
 				`UPDATE matches SET
 					status = ?, phase = ?, round = ?, round1_category = ?, round2_category = ?,
-					phase_started_at = ?, phase_deadline = ?, updated_at = ?,
-					completed_at = ?, abandoned_at = ?, abandoned_reason = ?,
-					round1_scribbler_id = ?, round1_scribble_revealed = ?, round2_scribble_revealed = ?
+					round1_prompt = ?, round2_prompt = ?, phase_started_at = ?, phase_deadline = ?,
+					updated_at = ?, completed_at = ?, abandoned_at = ?, abandoned_reason = ?
 				 WHERE id = ?`
 			)
 			.run(
@@ -667,21 +543,20 @@ export class SqliteMatchStore implements MatchStore {
 				match.round,
 				match.round1Category,
 				match.round2Category,
+				match.round1Prompt,
+				match.round2Prompt,
 				match.phaseStartedAt,
 				match.phaseDeadline,
 				match.updatedAt,
 				match.completedAt,
 				match.abandonedAt,
 				match.abandonedReason,
-				match.round1ScribblerId,
-				match.round1ScribbleRevealed ? 1 : 0,
-				match.round2ScribbleRevealed ? 1 : 0,
 				match.id
 			);
 		if (result.changes !== 1) throw new Error('Match row not found');
 	}
 
-	private writeRoles(matchId: PersistedMatch['id'], roles: readonly ParticipantRoleRecord[]): void {
+	private writeRoles(matchId: MatchId, roles: readonly ParticipantRoleRecord[]): void {
 		for (const role of roles) {
 			const result = this.db
 				.query('UPDATE participants SET role = ? WHERE match_id = ? AND player_id = ?')
@@ -710,10 +585,13 @@ export class SqliteMatchStore implements MatchStore {
 interface MatchRow {
 	id: string;
 	status: string;
+	origin: string;
 	phase: string;
 	round: number;
 	round1_category: string;
 	round2_category: string;
+	round1_prompt: string;
+	round2_prompt: string;
 	phase_started_at: number | null;
 	phase_deadline: number | null;
 	created_at: number;
@@ -721,9 +599,6 @@ interface MatchRow {
 	completed_at: number | null;
 	abandoned_at: number | null;
 	abandoned_reason: string | null;
-	round1_scribbler_id: string;
-	round1_scribble_revealed: number;
-	round2_scribble_revealed: number;
 }
 
 function parseMatchRow(matchRow: MatchRow): PersistedMatch {
@@ -737,32 +612,45 @@ function parseMatchRow(matchRow: MatchRow): PersistedMatch {
 	) {
 		throw new Error('Invalid persisted match status');
 	}
+	if (matchRow.origin !== 'queue' && matchRow.origin !== 'invite' && matchRow.origin !== 'rematch') {
+		throw new Error('Invalid persisted match origin');
+	}
 	if (matchRow.round !== 1 && matchRow.round !== 2) {
 		throw new Error('Invalid persisted round');
 	}
 	if (
-		(matchRow.round1_scribble_revealed !== 0 && matchRow.round1_scribble_revealed !== 1) ||
-		(matchRow.round2_scribble_revealed !== 0 && matchRow.round2_scribble_revealed !== 1)
+		matchRow.abandoned_reason !== null &&
+		!ABANDONED_REASONS.includes(matchRow.abandoned_reason as AbandonedReason)
 	) {
-		throw new Error('Invalid persisted scribble revealed flags');
+		throw new Error('Invalid persisted abandoned reason');
+	}
+	for (const value of [
+		matchRow.round1_category,
+		matchRow.round2_category,
+		matchRow.round1_prompt,
+		matchRow.round2_prompt
+	]) {
+		if (typeof value !== 'string' || value.length === 0) {
+			throw new Error('Invalid persisted match labels');
+		}
 	}
 	return {
 		id: matchRow.id as MatchId,
 		status: matchRow.status as MatchStatus,
+		origin: matchRow.origin as MatchOrigin,
 		phase: matchRow.phase as GamePhase,
 		round: matchRow.round as RoundNumber,
 		round1Category: matchRow.round1_category,
 		round2Category: matchRow.round2_category,
+		round1Prompt: matchRow.round1_prompt,
+		round2Prompt: matchRow.round2_prompt,
 		phaseStartedAt: matchRow.phase_started_at,
 		phaseDeadline: matchRow.phase_deadline,
 		createdAt: matchRow.created_at,
 		updatedAt: matchRow.updated_at,
 		completedAt: matchRow.completed_at,
 		abandonedAt: matchRow.abandoned_at,
-		abandonedReason: matchRow.abandoned_reason as AbandonedReason | null,
-		round1ScribblerId: matchRow.round1_scribbler_id as PlayerId,
-		round1ScribbleRevealed: matchRow.round1_scribble_revealed === 1,
-		round2ScribbleRevealed: matchRow.round2_scribble_revealed === 1
+		abandonedReason: matchRow.abandoned_reason as AbandonedReason | null
 	};
 }
 
@@ -786,52 +674,13 @@ interface StrokeRow {
 interface RoundResultRow {
 	round: number;
 	category: string;
-	label_player_id: string | null;
-	label_text: string | null;
-	label_normalized: string | null;
-	label_submitted_at: number | null;
-	bet_player_id: string | null;
-	outcome: string | null;
-	resolved_at: number | null;
-}
-
-interface BetRow {
-	round: number;
-	player_id: string;
-	guess_text: string | null;
-	guess_normalized: string | null;
-	submitted_at: number | null;
+	prompt: string;
+	guessed: number;
+	time_ms: number;
+	attempts: number;
+	resolved_at: number;
 }
 
 export function openMatchStore(path: string = resolveDatabasePath()): MatchStore {
 	return new SqliteMatchStore(path);
-}
-
-export class SqliteClipReader implements ClipReader {
-	constructor(private readonly path: string = resolveDatabasePath()) {}
-
-	readClip(clipId: string): ClipPayload | null {
-		if (!isClipId(clipId)) return null;
-		let db: Database | null = null;
-		try {
-			db = new Database(this.path, { readonly: true });
-			db.run('PRAGMA busy_timeout = 5000');
-			const row = db.query('SELECT payload_json FROM clips WHERE id = ?').get(clipId) as {
-				payload_json: string;
-			} | null;
-			if (!row) return null;
-			return parseClipPayload(row.payload_json);
-		} catch {
-			return null;
-		} finally {
-			try {
-				db?.close();
-			} catch {
-			}
-		}
-	}
-}
-
-export function openClipReader(path: string = resolveDatabasePath()): ClipReader {
-	return new SqliteClipReader(path);
 }

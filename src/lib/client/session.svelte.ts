@@ -2,6 +2,7 @@ import { PUBLIC_GAME_WS_URL } from '$app/env/public';
 import {
 	MAX_TOKEN_LENGTH,
 	PROTOCOL_VERSION,
+	isRoomId,
 	parseServerMessage,
 	roundForPhase,
 	type ClientMessage,
@@ -23,12 +24,9 @@ const ERROR_VISIBLE_MS = 5000;
 
 const PHASE_DURATION_MS: Record<GamePhase, number | null> = {
 	matched: 3000,
-	round1_scribble: 15_000,
-	round1_draw: 45_000,
-	round1_reveal: 10_000,
-	round2_scribble: 15_000,
-	round2_draw: 45_000,
-	round2_reveal: 10_000,
+	round1_draw: 60_000,
+	round1_reveal: null,
+	round2_draw: 60_000,
 	complete: null,
 	abandoned: null
 };
@@ -40,6 +38,10 @@ function resolveWsUrl(): string {
 	if (typeof configured === 'string' && configured.length > 0) return configured;
 	const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 	return `${protocol}//${window.location.hostname}:${DEFAULT_WS_PORT}/ws`;
+}
+
+function isTerminalMatch(match: MatchView): boolean {
+	return match.phase === 'complete' || match.phase === 'abandoned';
 }
 
 function readStoredToken(): string | null {
@@ -65,6 +67,7 @@ export class GameSession {
 	snapshot = $state.raw<Snapshot | null>(null);
 	fatalError = $state<string | null>(null);
 	serverError = $state<string | null>(null);
+	roomUnavailable = $state(false);
 	readonly strokes: StrokeBoard;
 
 	private socket: WebSocket | null = null;
@@ -76,6 +79,7 @@ export class GameSession {
 	private destroyed = false;
 	private fatal = false;
 	private welcomed = false;
+	private pendingRoomId: string | null;
 	private anchorServerNow = 0;
 	private anchorReceivedAt = 0;
 	private anchorDeadline: number | null = null;
@@ -100,7 +104,13 @@ export class GameSession {
 		return Math.min(1, Math.max(0, ms / this.anchorTotal));
 	});
 
-	constructor() {
+	constructor(options: { inviteRoomId?: string | null } = {}) {
+		const requested = options.inviteRoomId?.trim() ?? '';
+		this.pendingRoomId = requested.length > 0 ? requested : null;
+		if (this.pendingRoomId !== null && !isRoomId(this.pendingRoomId)) {
+			this.pendingRoomId = null;
+			this.roomUnavailable = true;
+		}
 		this.strokes = new StrokeBoard(
 			(message) => this.send(message),
 			() => this.isOpen()
@@ -133,16 +143,53 @@ export class GameSession {
 		this.send({ type: 'queue_leave' });
 	}
 
-	submitLabel(label: string): void {
+	roomCreate(): void {
 		if (!this.isOpen()) return;
 		this.clearServerError();
-		this.send({ type: 'label_submit', label });
+		this.send({ type: 'room_create' });
 	}
 
-	submitBet(guess: string): void {
+	roomLeave(): void {
 		if (!this.isOpen()) return;
 		this.clearServerError();
-		this.send({ type: 'bet_submit', guess });
+		this.send({ type: 'room_leave' });
+	}
+
+	roomJoin(roomId: string): void {
+		if (!this.isOpen() || !isRoomId(roomId)) {
+			this.roomUnavailable = true;
+			return;
+		}
+		this.clearServerError();
+		this.send({ type: 'room_join', roomId });
+	}
+
+	clearRoomUnavailable(): void {
+		this.roomUnavailable = false;
+	}
+
+	guessSubmit(guess: string): void {
+		if (!this.isOpen()) return;
+		this.clearServerError();
+		this.send({ type: 'guess_submit', guess });
+	}
+
+	chatSend(text: string): void {
+		if (!this.isOpen()) return;
+		this.clearServerError();
+		this.send({ type: 'chat_send', text });
+	}
+
+	nextReady(): void {
+		if (!this.isOpen()) return;
+		this.clearServerError();
+		this.send({ type: 'next_ready' });
+	}
+
+	rematchReady(): void {
+		if (!this.isOpen()) return;
+		this.clearServerError();
+		this.send({ type: 'rematch_ready' });
 	}
 
 	destroy(): void {
@@ -317,6 +364,7 @@ export class GameSession {
 				this.applySnapshot(message.snapshot);
 				this.clearServerError();
 				this.status = 'online';
+				this.tryJoinPendingRoom(message.snapshot);
 				break;
 			}
 			case 'snapshot': {
@@ -329,6 +377,10 @@ export class GameSession {
 				break;
 			}
 			case 'error': {
+				if (message.code === 'room_unavailable') {
+					this.pendingRoomId = null;
+					this.roomUnavailable = true;
+				}
 				this.showServerError(message.message);
 				break;
 			}
@@ -338,9 +390,29 @@ export class GameSession {
 		}
 	}
 
+	private tryJoinPendingRoom(snapshot: Snapshot): void {
+		const pending = this.pendingRoomId;
+		if (pending === null) return;
+		if (snapshot.match !== null && !isTerminalMatch(snapshot.match)) {
+			this.pendingRoomId = null;
+			return;
+		}
+		if (snapshot.self.inviteRoomId === pending) {
+			this.pendingRoomId = null;
+			return;
+		}
+		if (!isRoomId(pending)) {
+			this.pendingRoomId = null;
+			this.roomUnavailable = true;
+			return;
+		}
+		this.send({ type: 'room_join', roomId: pending });
+	}
+
 	private applySnapshot(snapshot: Snapshot): void {
 		this.snapshot = snapshot;
 		const match = snapshot.match;
+		if (match !== null && !isTerminalMatch(match)) this.pendingRoomId = null;
 		this.anchorServerNow = snapshot.serverNow;
 		this.anchorReceivedAt = performance.now();
 		this.anchorDeadline = match?.phaseDeadline ?? null;

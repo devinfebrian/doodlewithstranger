@@ -2,17 +2,18 @@ import { createHash } from 'node:crypto';
 import {
 	GAME_PHASES,
 	MAX_BATCH_POINTS,
+	MAX_CHAT_LENGTH,
+	MAX_GUESS_LENGTH,
 	MAX_POINTS_PER_ROUND,
 	MAX_POINTS_PER_STROKE,
 	MAX_STROKES_PER_ROUND,
 	drawKindForPhase,
 	type ClientMessage,
-	type ClipId,
-	type DrawKind,
 	type GamePhase,
 	type MatchId,
 	type PlayerId,
 	type ReconnectToken,
+	type RoomId,
 	type RoundNumber,
 	type RoundResultView,
 	type RoundRole,
@@ -24,23 +25,24 @@ import {
 	type StrokePoint,
 	type StrokeView
 } from '../src/lib/protocol';
+import { normalizeAnswer } from '../src/lib/normalize';
 import type {
 	AbandonedReason,
 	CreateParticipantRecord,
 	MatchCommand,
+	MatchOrigin,
 	MatchStatus,
 	MatchStore,
 	ParticipantRoleRecord,
-	PersistedBet,
-	PersistedClip,
-	PersistedLabel,
 	PersistedMatch,
 	PersistedMatchState,
 	PersistedParticipantRecord,
 	PersistedRoundRecord,
-	PersistedRoundResolution
+	PersistedRoundResult
 } from './repository';
 import {
+	type ChatEntry,
+	type GuessEntry,
 	type MatchState,
 	type StrokeMeta,
 	clonePoint,
@@ -48,33 +50,27 @@ import {
 	opponentOf,
 	roundStrokes
 } from './match-state';
-import {
-	resolveOutcome,
-	validateSubmission,
-	type SubmissionKind,
-	type SubmissionState
-} from './submissions';
-import { buildMatchClip } from './clips';
-import { buildMatchView, toRoundResultView } from './views';
+import { PROMPT_BANK } from './prompts';
+import { buildMatchView } from './views';
 
 export interface EngineOptions {
 	readyMs?: number;
-	scribbleMs?: number;
 	drawMs?: number;
-	revealMs?: number;
 	reconnectGraceMs?: number;
 	categories?: readonly string[];
+	prompts?: Record<string, readonly string[]>;
 	rng?: () => number;
 	newId?: () => string;
+	newRoomId?: () => string;
 	newToken?: () => string;
-	newClipId?: () => string;
 	repository: MatchStore;
 }
 
 export type Effect = { target: PlayerId; message: ServerMessage };
 export type GameCommand = Exclude<ClientMessage, { type: 'hello' } | { type: 'ping' }>;
 
-const DEFAULT_CATEGORIES = ['animal', 'food', 'vehicle', 'object', 'place', 'nature'] as const;
+const GUESS_MIN_INTERVAL_MS = 500;
+const CHAT_MIN_INTERVAL_MS = 1000;
 
 const ALIAS_LISTS: readonly [readonly string[], readonly string[]] = [
 	[
@@ -132,13 +128,9 @@ const ALIAS_LISTS: readonly [readonly string[], readonly string[]] = [
 ];
 
 const NEXT_PHASE: Partial<Record<GamePhase, GamePhase>> = {
-	matched: 'round1_scribble',
-	round1_scribble: 'round1_draw',
+	matched: 'round1_draw',
 	round1_draw: 'round1_reveal',
-	round1_reveal: 'round2_scribble',
-	round2_scribble: 'round2_draw',
-	round2_draw: 'round2_reveal',
-	round2_reveal: 'complete'
+	round2_draw: 'complete'
 };
 
 export type PersistedMatchVerdict = 'restore' | 'abandon-disconnect' | 'abandon-persistence';
@@ -148,20 +140,21 @@ export function classifyPersistedMatch(
 	now: number
 ): PersistedMatchVerdict {
 	if (!GAME_PHASES.includes(state.match.phase)) return 'abandon-persistence';
-	const terminal = isTerminalPhase(state.match.phase);
 	if (state.match.status === 'complete') {
 		return state.match.phase === 'complete' ? 'restore' : 'abandon-persistence';
 	}
 	if (state.match.status === 'abandoned') {
 		return state.match.phase === 'abandoned' ? 'restore' : 'abandon-persistence';
 	}
-	if (terminal) return 'abandon-persistence';
+	if (state.match.phase === 'round1_reveal' || state.match.phase === 'complete') {
+		return 'abandon-persistence';
+	}
 	if (NEXT_PHASE[state.match.phase] === undefined) return 'abandon-persistence';
-	if (state.match.phaseDeadline === null) return 'abandon-persistence';
 	if (state.participants.length !== 2) return 'abandon-persistence';
 	const [first, second] = state.participants;
 	if (first.playerId === second.playerId) return 'abandon-persistence';
 	if (first.role === second.role) return 'abandon-persistence';
+	if (state.match.phaseDeadline === null) return 'abandon-persistence';
 	if (state.match.phaseDeadline <= now) return 'abandon-disconnect';
 	return 'restore';
 }
@@ -174,6 +167,12 @@ interface PlayerState {
 	matchId: MatchId | null;
 	online: boolean;
 	offlineUntil: number | null;
+	inviteRoomId: RoomId | null;
+}
+
+interface InviteRoom {
+	id: RoomId;
+	inviterId: PlayerId;
 }
 
 function isTerminalPhase(phase: GamePhase): boolean {
@@ -203,55 +202,51 @@ function roundPointCount(match: MatchState): number {
 	return match.roundPointCounts[match.round - 1];
 }
 
-function restoredSubmission(record: PersistedLabel | PersistedBet | null): SubmissionState | null {
-	if (record === null) return null;
-	if ('guess' in record) {
-		return {
-			playerId: record.playerId,
-			text: record.guess,
-			normalized: record.normalizedGuess,
-			submittedAt: record.submittedAt
-		};
-	}
-	return {
-		playerId: record.playerId,
-		text: record.text,
-		normalized: record.normalizedText,
-		submittedAt: record.submittedAt
-	};
+function validateGuessText(raw: string): { text: string; normalized: string } | null {
+	const text = raw.trim();
+	if (text.length < 1 || text.length > MAX_GUESS_LENGTH) return null;
+	const normalized = normalizeAnswer(text);
+	if (normalized.length === 0) return null;
+	return { text, normalized };
+}
+
+function validateChatText(raw: string): string | null {
+	const text = raw.trim();
+	if (text.length < 1 || text.length > MAX_CHAT_LENGTH) return null;
+	return text;
 }
 
 export class GameEngine {
 	private readonly readyMs: number;
-	private readonly scribbleMs: number;
 	private readonly drawMs: number;
-	private readonly revealMs: number;
 	private readonly reconnectGraceMs: number;
 	private readonly categories: readonly string[];
+	private readonly promptBank: Record<string, readonly string[]>;
 	private readonly rng: () => number;
 	private readonly newId: () => string;
+	private readonly newRoomId: () => string;
 	private readonly newToken: () => string;
-	private readonly newClipId: () => string;
 	private readonly repository: MatchStore;
 
 	private readonly players = new Map<PlayerId, PlayerState>();
 	private readonly playersByTokenHash = new Map<string, PlayerId>();
 	private readonly matches = new Map<MatchId, MatchState>();
+	private readonly rooms = new Map<RoomId, InviteRoom>();
 	private readonly queue: PlayerId[] = [];
 	private revision = 0;
 
 	constructor(options: EngineOptions) {
 		this.readyMs = options.readyMs ?? 3000;
-		this.scribbleMs = options.scribbleMs ?? 15000;
-		this.drawMs = options.drawMs ?? 45000;
-		this.revealMs = options.revealMs ?? 10000;
+		this.drawMs = options.drawMs ?? 60000;
 		this.reconnectGraceMs = options.reconnectGraceMs ?? 15000;
-		this.categories =
-			options.categories && options.categories.length > 0 ? options.categories : DEFAULT_CATEGORIES;
+		this.promptBank = options.prompts ?? PROMPT_BANK;
+		const bankCategories = Object.keys(this.promptBank);
+		const filtered = options.categories?.filter((category) => bankCategories.includes(category)) ?? [];
+		this.categories = filtered.length > 0 ? filtered : bankCategories;
 		this.rng = options.rng ?? Math.random;
 		this.newId = options.newId ?? (() => globalThis.crypto.randomUUID());
+		this.newRoomId = options.newRoomId ?? (() => globalThis.crypto.randomUUID());
 		this.newToken = options.newToken ?? (() => globalThis.crypto.randomUUID());
-		this.newClipId = options.newClipId ?? (() => globalThis.crypto.randomUUID());
 		this.repository = options.repository;
 	}
 
@@ -278,7 +273,7 @@ export class GameEngine {
 				if (changed) this.revision++;
 
 				const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
-				if (match && !isTerminalPhase(match.phase)) {
+				if (match) {
 					const opponentId = opponentOf(match.players, player.id);
 					this.pushSnapshot(opponentId, now, effects);
 				}
@@ -301,7 +296,8 @@ export class GameEngine {
 			queued: false,
 			matchId: null,
 			online: true,
-			offlineUntil: null
+			offlineUntil: null,
+			inviteRoomId: null
 		};
 		this.players.set(id, player);
 		this.playersByTokenHash.set(tokenHash, id);
@@ -315,6 +311,14 @@ export class GameEngine {
 
 		const player = this.players.get(playerId);
 		if (!player) return effects;
+
+		if (player.inviteRoomId !== null) {
+			this.deleteRoom(player.inviteRoomId);
+			player.inviteRoomId = null;
+			player.online = false;
+			this.revision++;
+			return effects;
+		}
 
 		if (player.queued) {
 			this.removeFromQueue(playerId);
@@ -374,6 +378,15 @@ export class GameEngine {
 			case 'queue_leave':
 				this.handleQueueLeave(player, now, effects);
 				return effects;
+			case 'room_create':
+				this.handleRoomCreate(player, now, effects);
+				return effects;
+			case 'room_leave':
+				this.handleRoomLeave(player, now, effects);
+				return effects;
+			case 'room_join':
+				this.handleRoomJoin(player, command.roomId, now, effects);
+				return effects;
 			case 'stroke_start':
 				this.handleStrokeStart(player, command.strokeId, command.x, command.y, now, effects);
 				return effects;
@@ -383,11 +396,17 @@ export class GameEngine {
 			case 'stroke_end':
 				this.handleStrokeEnd(player, command.strokeId, now, effects);
 				return effects;
-			case 'label_submit':
-				this.handleSubmission(player, 'label', command.label, now, effects);
+			case 'guess_submit':
+				this.handleGuess(player, command.guess, now, effects);
 				return effects;
-			case 'bet_submit':
-				this.handleSubmission(player, 'bet', command.guess, now, effects);
+			case 'chat_send':
+				this.handleChat(player, command.text, now, effects);
+				return effects;
+			case 'next_ready':
+				this.handleNextReady(player, now, effects);
+				return effects;
+			case 'rematch_ready':
+				this.handleRematchReady(player, now, effects);
 				return effects;
 		}
 		return effects;
@@ -432,19 +451,16 @@ export class GameEngine {
 					{
 						round: 1,
 						category: identity.match.round1Category,
-						label: null,
-						bet: null,
-						resolution: null
+						prompt: identity.match.round1Prompt,
+						result: null
 					},
 					{
 						round: 2,
 						category: identity.match.round2Category,
-						label: null,
-						bet: null,
-						resolution: null
+						prompt: identity.match.round2Prompt,
+						result: null
 					}
-				],
-				clipId: null
+				]
 			};
 			try {
 				this.restoreMatchState(state, now, tokenHash);
@@ -503,18 +519,41 @@ export class GameEngine {
 		return earliest;
 	}
 
+	private leaveTerminalMatch(player: PlayerState, now: number, effects: Effect[]): void {
+		if (player.matchId === null) return;
+		const oldMatch = this.matches.get(player.matchId);
+		const oldMatchId = player.matchId;
+		player.matchId = null;
+		if (oldMatch && isTerminalPhase(oldMatch.phase)) {
+			const opponentId = opponentOf(oldMatch.players, player.id);
+			this.pushSnapshot(opponentId, now, effects);
+		}
+		this.maybeDeleteMatch(oldMatchId);
+	}
+
 	private handleQueueJoin(player: PlayerState, now: number, effects: Effect[]): void {
 		if (player.queued) return;
+
+		if (player.inviteRoomId !== null) {
+			this.deleteRoom(player.inviteRoomId);
+			player.inviteRoomId = null;
+		}
 
 		if (player.matchId !== null) {
 			const existing = this.matches.get(player.matchId);
 			if (existing && !isTerminalPhase(existing.phase)) {
-				this.pushError(player.id, 'already_in_match', 'Already in a match', effects);
-				return;
+				const opponentId = opponentOf(existing.players, player.id);
+				const opponent = this.players.get(opponentId);
+				const canLeaveReveal =
+					existing.phase === 'round1_reveal' && (!opponent || !opponent.online);
+				if (!canLeaveReveal) {
+					this.pushError(player.id, 'already_in_match', 'Already in a match', effects);
+					return;
+				}
+				if (!this.abandonMatch(existing, now, now, effects)) return;
+				this.emitMatchSnapshots(existing, now, effects);
 			}
-			const oldMatchId = player.matchId;
-			player.matchId = null;
-			this.maybeDeleteMatch(oldMatchId);
+			this.leaveTerminalMatch(player, now, effects);
 		}
 
 		player.queued = true;
@@ -537,6 +576,92 @@ export class GameEngine {
 		player.queued = false;
 		this.revision++;
 		this.pushSnapshot(player.id, now, effects);
+		this.emitQueueSnapshots(now, effects);
+	}
+
+	private handleRoomCreate(player: PlayerState, now: number, effects: Effect[]): void {
+		if (player.inviteRoomId !== null) {
+			this.pushSnapshot(player.id, now, effects);
+			return;
+		}
+		if (player.queued) {
+			this.removeFromQueue(player.id);
+			player.queued = false;
+		}
+		if (player.matchId !== null) {
+			const existing = this.matches.get(player.matchId);
+			if (existing && !isTerminalPhase(existing.phase)) {
+				this.pushError(player.id, 'already_in_match', 'Already in a match', effects);
+				return;
+			}
+			this.leaveTerminalMatch(player, now, effects);
+		}
+		let roomId = this.newRoomId() as RoomId;
+		for (let attempt = 0; attempt < 5 && this.rooms.has(roomId); attempt += 1) {
+			roomId = this.newRoomId() as RoomId;
+		}
+		this.rooms.set(roomId, { id: roomId, inviterId: player.id });
+		player.inviteRoomId = roomId;
+		player.alias = null;
+		player.offlineUntil = null;
+		this.revision++;
+		this.pushSnapshot(player.id, now, effects);
+		this.emitQueueSnapshots(now, effects);
+	}
+
+	private handleRoomLeave(player: PlayerState, now: number, effects: Effect[]): void {
+		if (player.inviteRoomId !== null) {
+			this.deleteRoom(player.inviteRoomId);
+			player.inviteRoomId = null;
+			this.revision++;
+		}
+		this.pushSnapshot(player.id, now, effects);
+	}
+
+	private handleRoomJoin(
+		player: PlayerState,
+		roomId: RoomId,
+		now: number,
+		effects: Effect[]
+	): void {
+		const room = this.rooms.get(roomId);
+		const inviter = room !== undefined ? this.players.get(room.inviterId) : undefined;
+		if (!room || !inviter || !inviter.online || inviter.id === player.id) {
+			this.pushError(player.id, 'room_unavailable', 'Room unavailable', effects);
+			return;
+		}
+		if (player.matchId !== null) {
+			const existing = this.matches.get(player.matchId);
+			if (existing && !isTerminalPhase(existing.phase)) {
+				this.pushError(player.id, 'already_in_match', 'Already in a match', effects);
+				return;
+			}
+			this.leaveTerminalMatch(player, now, effects);
+		}
+		if (player.queued) {
+			this.removeFromQueue(player.id);
+			player.queued = false;
+		}
+		if (player.inviteRoomId !== null) {
+			this.deleteRoom(player.inviteRoomId);
+			player.inviteRoomId = null;
+		}
+		this.deleteRoom(roomId);
+		inviter.inviteRoomId = null;
+		player.inviteRoomId = null;
+
+		const created = this.createMatchForPlayers(
+			inviter,
+			player,
+			now,
+			effects,
+			[],
+			false,
+			'invite'
+		);
+		if (created) {
+			this.emitMatchSnapshots(created, now, effects);
+		}
 		this.emitQueueSnapshots(now, effects);
 	}
 
@@ -618,16 +743,14 @@ export class GameEngine {
 		match.activeStroke = stroke;
 		this.revision++;
 
-		if (kind === 'finish') {
-			const event: StrokeEvent = {
-				kind: 'start',
-				strokeId,
-				round: match.round,
-				drawKind: kind,
-				point: clonePoint(point)
-			};
-			this.pushStrokeEvent(match, player.id, event, effects);
-		}
+		const event: StrokeEvent = {
+			kind: 'start',
+			strokeId,
+			round: match.round,
+			drawKind: kind,
+			point: clonePoint(point)
+		};
+		this.pushStrokeEvent(match, player.id, event, effects);
 	}
 
 	private handleStrokePoints(
@@ -689,14 +812,12 @@ export class GameEngine {
 		match.updatedAt = now;
 		this.revision++;
 
-		if (drawKindForPhase(match.phase) === 'finish') {
-			const event: StrokeEvent = {
-				kind: 'append',
-				strokeId: active.id,
-				points: points.map(clonePoint)
-			};
-			this.pushStrokeEvent(match, player.id, event, effects);
-		}
+		const event: StrokeEvent = {
+			kind: 'append',
+			strokeId: active.id,
+			points: points.map(clonePoint)
+		};
+		this.pushStrokeEvent(match, player.id, event, effects);
 	}
 
 	private handleStrokeEnd(
@@ -737,93 +858,164 @@ export class GameEngine {
 		match.activeStroke = null;
 		this.revision++;
 
-		if (drawKindForPhase(match.phase) === 'finish') {
-			const event: StrokeEvent = { kind: 'end', strokeId };
-			this.pushStrokeEvent(match, player.id, event, effects);
-		}
+		const event: StrokeEvent = { kind: 'end', strokeId };
+		this.pushStrokeEvent(match, player.id, event, effects);
 	}
 
-	private handleSubmission(
+	private handleGuess(
 		player: PlayerState,
-		kind: SubmissionKind,
-		rawText: string,
+		rawGuess: string,
 		now: number,
 		effects: Effect[]
 	): void {
 		const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
-		if (!match) {
-			this.pushError(player.id, 'wrong_phase', 'Submissions are not allowed right now', effects);
+		if (!match || (match.phase !== 'round1_draw' && match.phase !== 'round2_draw')) {
+			this.pushError(player.id, 'wrong_phase', 'Guesses are not allowed right now', effects);
 			return;
 		}
-		if (
-			match.phase === 'round1_reveal' ||
-			match.phase === 'round2_reveal' ||
-			match.phase === 'complete'
-		) {
-			this.pushError(player.id, 'late_submission', 'Submission is late', effects);
+		if (match.roles.get(player.id) !== 'B') {
+			this.pushError(player.id, 'wrong_role', 'Only the guesser can guess', effects);
 			return;
 		}
-		if (match.phase !== 'round1_draw' && match.phase !== 'round2_draw') {
-			this.pushError(player.id, 'wrong_phase', 'Submissions are not allowed right now', effects);
+		const validated = validateGuessText(rawGuess);
+		if (validated === null) {
+			this.pushError(player.id, 'invalid_guess', 'Invalid guess', effects);
 			return;
 		}
-		const expectedRole: RoundRole = kind === 'label' ? 'B' : 'A';
-		if (match.roles.get(player.id) !== expectedRole) {
-			this.pushError(player.id, 'wrong_role', 'Not allowed to submit that here', effects);
+		const lastAt = match.lastGuessAt.get(player.id);
+		if (lastAt !== undefined && now - lastAt < GUESS_MIN_INTERVAL_MS) {
+			this.pushError(player.id, 'rate_limited', 'Guess too fast', effects);
 			return;
 		}
 		const slot = match.round - 1;
-		const existing = kind === 'label' ? match.labels[slot] : match.bets[slot];
-		if (existing !== null) {
-			this.pushError(player.id, 'duplicate_submission', 'Already submitted', effects);
-			return;
-		}
-		const validated = validateSubmission(kind, rawText);
-		if (validated === null) {
-			this.pushError(player.id, 'invalid_submission', 'Invalid submission', effects);
-			return;
-		}
-		const submission: SubmissionState = {
+		const correct = validated.normalized === normalizeAnswer(match.prompt);
+		const entry: GuessEntry = {
 			playerId: player.id,
 			text: validated.text,
 			normalized: validated.normalized,
-			submittedAt: now
+			at: now,
+			correct
 		};
-		const ok = this.persistOrAbandon(
-			match,
-			now,
-			effects,
-			kind === 'label'
-				? {
-						type: 'save-label',
-						label: {
-							matchId: match.id,
-							round: match.round,
-							category: match.category,
-							playerId: player.id,
-							text: submission.text,
-							normalizedText: submission.normalized,
-							submittedAt: submission.submittedAt
-						}
-					}
-				: {
-						type: 'save-bet',
-						bet: {
-							matchId: match.id,
-							round: match.round,
-							playerId: player.id,
-							guess: submission.text,
-							normalizedGuess: submission.normalized,
-							submittedAt: submission.submittedAt
-						}
-					}
-		);
-		if (!ok) return;
-		if (kind === 'label') match.labels[slot] = submission;
-		else match.bets[slot] = submission;
+		match.guesses[slot].push(entry);
+		match.lastGuessAt.set(player.id, now);
+		match.updatedAt = now;
+		this.revision++;
+
+		if (correct) {
+			if (match.activeStroke !== null) {
+				if (!this.flushActiveStroke(match, now, now, effects)) return;
+			}
+			if (!this.transitionMatch(match, now, now, effects, true)) return;
+		}
+		this.emitMatchSnapshots(match, now, effects);
+	}
+
+	private handleChat(player: PlayerState, rawText: string, now: number, effects: Effect[]): void {
+		const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
+		if (!match || (match.phase !== 'round1_reveal' && match.phase !== 'complete')) {
+			this.pushError(player.id, 'wrong_phase', 'Chat is closed right now', effects);
+			return;
+		}
+		const text = validateChatText(rawText);
+		if (text === null) {
+			this.pushError(player.id, 'invalid_chat', 'Invalid message', effects);
+			return;
+		}
+		const lastAt = match.lastChatAt.get(player.id);
+		if (lastAt !== undefined && now - lastAt < CHAT_MIN_INTERVAL_MS) {
+			this.pushError(player.id, 'rate_limited', 'Slow down', effects);
+			return;
+		}
+		const entry: ChatEntry = { playerId: player.id, text, at: now };
+		match.chat.push(entry);
+		if (match.chat.length > 100) match.chat.shift();
+		match.lastChatAt.set(player.id, now);
 		match.updatedAt = now;
 		this.revision++;
 		this.emitMatchSnapshots(match, now, effects);
+	}
+
+	private handleNextReady(player: PlayerState, now: number, effects: Effect[]): void {
+		const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
+		if (!match || match.phase !== 'round1_reveal') {
+			this.pushError(player.id, 'wrong_phase', 'Not waiting for the next round', effects);
+			return;
+		}
+		match.nextReady.add(player.id);
+		this.revision++;
+		if (match.nextReady.size >= 2) {
+			this.startRound2(match, now, effects);
+			return;
+		}
+		this.emitMatchSnapshots(match, now, effects);
+	}
+
+	private handleRematchReady(player: PlayerState, now: number, effects: Effect[]): void {
+		const match = player.matchId !== null ? this.matches.get(player.matchId) : undefined;
+		if (!match || match.phase !== 'complete') {
+			this.pushError(player.id, 'wrong_phase', 'Rematch is not available', effects);
+			return;
+		}
+		const opponentId = opponentOf(match.players, player.id);
+		const opponent = this.players.get(opponentId);
+		if (!opponent || opponent.matchId !== match.id) {
+			this.pushError(player.id, 'not_ready', 'Opponent left', effects);
+			return;
+		}
+		match.rematchReady.add(player.id);
+		this.revision++;
+		if (match.rematchReady.size >= 2) {
+			this.createRematch(match, now, effects);
+			return;
+		}
+		this.emitMatchSnapshots(match, now, effects);
+	}
+
+	private startRound2(match: MatchState, now: number, effects: Effect[]): void {
+		for (const [playerId, role] of match.roles) {
+			match.roles.set(playerId, role === 'A' ? 'B' : 'A');
+		}
+		match.phase = 'round2_draw';
+		match.round = 2;
+		match.category = match.round2Category;
+		match.prompt = match.round2Prompt;
+		match.phaseStartedAt = now;
+		match.phaseDeadline = now + this.drawMs;
+		match.updatedAt = now;
+		match.chat = [];
+		match.nextReady.clear();
+		match.rematchReady.clear();
+		match.lastChatAt.clear();
+		match.lastGuessAt.clear();
+		this.revision++;
+		if (
+			!this.persistOrAbandon(match, now, effects, {
+				type: 'save-match',
+				match: this.persistedMatch(match),
+				roles: this.roleRecords(match)
+			})
+		) {
+			return;
+		}
+		this.emitMatchSnapshots(match, now, effects);
+	}
+
+	private createRematch(oldMatch: MatchState, now: number, effects: Effect[]): void {
+		const first = this.players.get(oldMatch.players[0]);
+		const second = this.players.get(oldMatch.players[1]);
+		if (!first || !second) return;
+		const oldId = oldMatch.id;
+		const created = this.createMatchForPlayers(
+			first,
+			second,
+			now,
+			effects,
+			[oldMatch.round1Prompt, oldMatch.round2Prompt],
+			true,
+			'rematch'
+		);
+		this.maybeDeleteMatch(oldId);
+		if (created) this.emitMatchSnapshots(created, now, effects);
 	}
 
 	private pairQueue(now: number, effects: Effect[]): MatchState[] {
@@ -840,98 +1032,134 @@ export class GameEngine {
 			const second = this.players.get(secondId);
 			if (!first || !second) continue;
 
-			const swapSeats = this.rng() < 0.5;
-			const roleAId = swapSeats ? secondId : firstId;
-			const roleBId = swapSeats ? firstId : secondId;
-			const roleAPlayer = swapSeats ? second : first;
-			const roleBPlayer = swapSeats ? first : second;
-
-			roleAPlayer.queued = false;
-			roleBPlayer.queued = false;
-
-			const round1Category = this.pickCategory();
-			const round2Category = this.pickCategory(round1Category);
-			const aliasA = pick(ALIAS_LISTS[0], this.rng);
-			const aliasB = pick(ALIAS_LISTS[1], this.rng);
-			const deadline = now + this.readyMs;
-
-			const match: MatchState = {
-				id: this.newId() as MatchId,
-				players: [roleAId, roleBId],
-				roles: new Map<PlayerId, RoundRole>([
-					[roleAId, 'A'],
-					[roleBId, 'B']
-				]),
-				aliases: new Map<PlayerId, string>([
-					[roleAId, aliasA],
-					[roleBId, aliasB]
-				]),
-				phase: 'matched',
-				round: 1,
-				round1Category,
-				round2Category,
-				category: round1Category,
-				phaseStartedAt: now,
-				phaseDeadline: deadline,
-				createdAt: now,
-				updatedAt: now,
-				completedAt: null,
-				abandonedAt: null,
-				round1ScribblerId: roleAId,
-				round1Strokes: [],
-				round2Strokes: [],
-				roundPointCounts: [0, 0],
-				scribbleRevealed: [false, false],
-				strokeMeta: new Map(),
-				activeStroke: null,
-				labels: [null, null],
-				bets: [null, null],
-				results: [null, null],
-				clipId: null,
-				abandonedReason: null
-			};
-
-			roleAPlayer.matchId = match.id;
-			roleAPlayer.alias = aliasA;
-			roleBPlayer.matchId = match.id;
-			roleBPlayer.alias = aliasB;
-
-			this.matches.set(match.id, match);
-			this.revision++;
-			const participants: CreateParticipantRecord[] = [
-				{
-					playerId: roleAId,
-					alias: aliasA,
-					role: 'A',
-					tokenHash: roleAPlayer.tokenHash
-				},
-				{
-					playerId: roleBId,
-					alias: aliasB,
-					role: 'B',
-					tokenHash: roleBPlayer.tokenHash
-				}
-			];
-			const persisted = this.persistedMatch(match);
-			if (
-				!this.persistOrAbandon(match, now, effects, {
-					type: 'create-match',
-					match: persisted,
-					participants
-				})
-			) {
-				continue;
-			}
-			created.push(match);
+			const match = this.createMatchForPlayers(first, second, now, effects, [], false, 'queue');
+			if (match) created.push(match);
 		}
 		return created;
 	}
 
-	private pickCategory(exclude?: string): string {
-		const filtered =
-			exclude === undefined ? this.categories : this.categories.filter((item) => item !== exclude);
-		const choices = filtered.length > 0 ? filtered : this.categories;
-		return pick(choices, this.rng);
+	private createMatchForPlayers(
+		first: PlayerState,
+		second: PlayerState,
+		now: number,
+		effects: Effect[],
+		excludePrompts: readonly string[],
+		keepAliases: boolean,
+		origin: MatchOrigin
+	): MatchState | null {
+		const swapSeats = this.rng() < 0.5;
+		const roleAId = swapSeats ? second.id : first.id;
+		const roleBId = swapSeats ? first.id : second.id;
+		const roleAPlayer = swapSeats ? second : first;
+		const roleBPlayer = swapSeats ? first : second;
+
+		roleAPlayer.queued = false;
+		roleBPlayer.queued = false;
+		roleAPlayer.inviteRoomId = null;
+		roleBPlayer.inviteRoomId = null;
+
+		const { category: round1Category, prompt: round1Prompt } =
+			this.pickPromptPair(excludePrompts);
+		const { category: round2Category, prompt: round2Prompt } = this.pickPromptPair([
+			...excludePrompts,
+			round1Prompt,
+			round1Category
+		]);
+		const aliasA =
+			keepAliases && roleAPlayer.alias !== null ? roleAPlayer.alias : pick(ALIAS_LISTS[0], this.rng);
+		const aliasB =
+			keepAliases && roleBPlayer.alias !== null ? roleBPlayer.alias : pick(ALIAS_LISTS[1], this.rng);
+		const deadline = now + this.readyMs;
+
+		const match: MatchState = {
+			id: this.newId() as MatchId,
+			origin,
+			players: [roleAId, roleBId],
+			roles: new Map<PlayerId, RoundRole>([
+				[roleAId, 'A'],
+				[roleBId, 'B']
+			]),
+			aliases: new Map<PlayerId, string>([
+				[roleAId, aliasA],
+				[roleBId, aliasB]
+			]),
+			phase: 'matched',
+			round: 1,
+			round1Category,
+			round2Category,
+			round1Prompt,
+			round2Prompt,
+			category: round1Category,
+			prompt: round1Prompt,
+			phaseStartedAt: now,
+			phaseDeadline: deadline,
+			createdAt: now,
+			updatedAt: now,
+			completedAt: null,
+			abandonedAt: null,
+			abandonedReason: null,
+			round1Strokes: [],
+			round2Strokes: [],
+			roundPointCounts: [0, 0],
+			strokeMeta: new Map(),
+			activeStroke: null,
+			guesses: [[], []],
+			results: [null, null],
+			chat: [],
+			nextReady: new Set(),
+			rematchReady: new Set(),
+			lastGuessAt: new Map(),
+			lastChatAt: new Map()
+		};
+
+		roleAPlayer.matchId = match.id;
+		roleAPlayer.alias = aliasA;
+		roleBPlayer.matchId = match.id;
+		roleBPlayer.alias = aliasB;
+
+		this.matches.set(match.id, match);
+		this.revision++;
+		const participants: CreateParticipantRecord[] = [
+			{
+				playerId: roleAId,
+				alias: aliasA,
+				role: 'A',
+				tokenHash: roleAPlayer.tokenHash
+			},
+			{
+				playerId: roleBId,
+				alias: aliasB,
+				role: 'B',
+				tokenHash: roleBPlayer.tokenHash
+			}
+		];
+		if (
+			!this.persistOrAbandon(match, now, effects, {
+				type: 'create-match',
+				match: this.persistedMatch(match),
+				participants
+			})
+		) {
+			return null;
+		}
+		return match;
+	}
+
+	private pickPromptPair(exclude: readonly string[]): { category: string; prompt: string } {
+		const excluded = new Set(exclude.map((value) => normalizeAnswer(value)));
+		const categories = this.categories.length > 0 ? this.categories : Object.keys(this.promptBank);
+		const usable = categories.filter((category) => {
+			if (excluded.has(normalizeAnswer(category))) return false;
+			const prompts = this.promptBank[category] ?? [];
+			return prompts.some((prompt) => !excluded.has(normalizeAnswer(prompt)));
+		});
+		const pool = usable.length > 0 ? usable : categories;
+		const category = pick(pool, this.rng);
+		const prompts = (this.promptBank[category] ?? []).filter(
+			(prompt) => !excluded.has(normalizeAnswer(prompt))
+		);
+		const prompt = prompts.length > 0 ? pick(prompts, this.rng) : pick(this.promptBank[category], this.rng);
+		return { category, prompt };
 	}
 
 	private advance(now: number, effects: Effect[]): void {
@@ -942,10 +1170,6 @@ export class GameEngine {
 
 	private advanceMatch(match: MatchState, now: number, effects: Effect[]): void {
 		while (!isTerminalPhase(match.phase)) {
-			if (NEXT_PHASE[match.phase] === undefined) {
-				this.failPersistence(match, now, effects);
-				return;
-			}
 			const phaseDue = match.phaseDeadline;
 			let graceDue: number | null = null;
 			for (const playerId of match.players) {
@@ -956,9 +1180,8 @@ export class GameEngine {
 			}
 
 			if (phaseDue !== null && phaseDue <= now && (graceDue === null || phaseDue <= graceDue)) {
-				if (!this.transitionMatch(match, phaseDue, now, effects)) return;
+				if (!this.transitionMatch(match, phaseDue, now, effects, false)) return;
 				this.emitMatchSnapshots(match, now, effects);
-				if (isTerminalPhase(match.phase)) return;
 				continue;
 			}
 
@@ -967,7 +1190,6 @@ export class GameEngine {
 				this.emitMatchSnapshots(match, now, effects);
 				return;
 			}
-
 			return;
 		}
 	}
@@ -976,7 +1198,8 @@ export class GameEngine {
 		match: MatchState,
 		startAt: number,
 		now: number,
-		effects: Effect[]
+		effects: Effect[],
+		guessed: boolean
 	): boolean {
 		const next = NEXT_PHASE[match.phase];
 		if (!next) return true;
@@ -984,82 +1207,67 @@ export class GameEngine {
 			if (!this.flushActiveStroke(match, startAt, now, effects)) return false;
 		}
 		match.phase = next;
-		if (next === 'round1_draw') match.scribbleRevealed[0] = true;
-		if (next === 'round2_draw') match.scribbleRevealed[1] = true;
-		match.phaseStartedAt = startAt;
 		match.updatedAt = startAt;
 
-		let roles: ParticipantRoleRecord[] | undefined;
-		let reveal: {
-			slot: 0 | 1;
-			result: RoundResultView;
-			resolution: PersistedRoundResolution;
-		} | null = null;
-
-		if (next === 'round2_scribble') {
-			match.round = 2;
-			match.category = match.round2Category;
-			for (const [playerId, role] of match.roles) {
-				match.roles.set(playerId, role === 'A' ? 'B' : 'A');
-			}
-			roles = this.roleRecords(match);
-		}
-
-		if (next === 'round1_reveal' || next === 'round2_reveal') {
-			const round: RoundNumber = next === 'round1_reveal' ? 1 : 2;
-			reveal = this.buildRoundResolution(match, round, startAt);
-		}
-
-		if (next === 'complete') {
-			match.phaseDeadline = null;
-			match.completedAt = startAt;
-		} else {
-			match.phaseDeadline = startAt + this.phaseDuration(next);
-		}
-		match.activeStroke = null;
-		this.revision++;
-
-		const persisted = this.persistedMatch(match);
-		if (reveal !== null) {
-			const currentReveal = reveal;
-			if (
-				!this.persistOrAbandon(match, now, effects, {
-					type: 'resolve-round',
-					resolution: currentReveal.resolution,
-					match: persisted,
-					roles
-				})
-			) {
-				return false;
-			}
-			match.results[currentReveal.slot] = currentReveal.result;
-			return true;
-		}
-		if (next === 'complete') {
-			const clip: PersistedClip = {
-				id: this.newClipId() as ClipId,
-				matchId: match.id,
-				payload: buildMatchClip(match, match.round1ScribblerId, {
-					scribbleMs: this.scribbleMs,
-					drawMs: this.drawMs
-				}),
-				createdAt: startAt
-			};
-			const ok = this.persistOrAbandon(match, now, effects, {
+		if (next === 'round1_draw') {
+			match.phaseStartedAt = startAt;
+			match.phaseDeadline = startAt + this.drawMs;
+			match.category = match.round1Category;
+			match.prompt = match.round1Prompt;
+			match.round = 1;
+			this.revision++;
+			return this.persistOrAbandon(match, now, effects, {
 				type: 'save-match',
-				match: persisted,
-				roles,
-				clip
+				match: this.persistedMatch(match)
 			});
-			if (!ok) return false;
-			match.clipId = clip.id;
-			return true;
 		}
+
+		const round: RoundNumber = next === 'round1_reveal' ? 1 : 2;
+		const slot = (round - 1) as 0 | 1;
+		const result = this.buildRoundResult(match, round, startAt, guessed);
+		match.phaseStartedAt = startAt;
+		match.results[slot] = result;
+		match.phaseDeadline = null;
+		if (next === 'complete') {
+			match.completedAt = startAt;
+			match.round = 2;
+		}
+		this.revision++;
+		const resolution: PersistedRoundResult = {
+			matchId: match.id,
+			round,
+			category: result.category,
+			prompt: result.prompt,
+			guessed: result.guessed,
+			timeMs: result.timeMs,
+			attempts: result.attempts,
+			resolvedAt: startAt
+		};
 		return this.persistOrAbandon(match, now, effects, {
-			type: 'save-match',
-			match: persisted,
-			roles
+			type: 'resolve-round',
+			resolution,
+			match: this.persistedMatch(match)
 		});
+	}
+
+	private buildRoundResult(
+		match: MatchState,
+		round: RoundNumber,
+		at: number,
+		guessed: boolean
+	): RoundResultView {
+		const slot = round - 1;
+		const startedAt = match.phaseStartedAt ?? at;
+		const elapsed = Math.floor(at - startedAt);
+		const capped = Number.isFinite(elapsed) ? Math.min(Math.max(elapsed, 0), this.drawMs) : 0;
+		return {
+			round,
+			category: match.category,
+			prompt: match.prompt,
+			guessed,
+			timeMs: guessed ? capped : this.drawMs,
+			attempts: match.guesses[slot].length
+		};
 	}
 
 	private abandonMatch(
@@ -1084,36 +1292,6 @@ export class GameEngine {
 			match: persisted,
 			roles: this.roleRecords(match)
 		});
-	}
-
-	private buildRoundResolution(
-		match: MatchState,
-		round: RoundNumber,
-		resolvedAt: number
-	): { slot: 0 | 1; result: RoundResultView; resolution: PersistedRoundResolution } {
-		const slot = (round - 1) as 0 | 1;
-		const label = match.labels[slot];
-		const bet = match.bets[slot];
-		const outcome = resolveOutcome(label, bet);
-		const category = round === 1 ? match.round1Category : match.round2Category;
-		const result = toRoundResultView(round, category, label, bet, outcome);
-		const betPlayerId =
-			bet?.playerId ??
-			match.players.find((playerId) => match.roles.get(playerId) === 'A') ??
-			match.players[0];
-		const resolution: PersistedRoundResolution = {
-			matchId: match.id,
-			round,
-			category,
-			labelPlayerId: label?.playerId ?? null,
-			labelText: label?.text ?? null,
-			labelNormalized: label?.normalized ?? null,
-			labelSubmittedAt: label?.submittedAt ?? null,
-			betPlayerId,
-			outcome,
-			resolvedAt
-		};
-		return { slot, result, resolution };
 	}
 
 	private flushActiveStroke(
@@ -1192,20 +1370,20 @@ export class GameEngine {
 		return {
 			id: match.id,
 			status,
+			origin: match.origin,
 			phase: match.phase,
 			round: match.round,
 			round1Category: match.round1Category,
 			round2Category: match.round2Category,
+			round1Prompt: match.round1Prompt,
+			round2Prompt: match.round2Prompt,
 			phaseStartedAt: match.phaseStartedAt,
 			phaseDeadline: match.phaseDeadline,
 			createdAt: match.createdAt,
 			updatedAt: match.updatedAt,
 			completedAt: match.completedAt,
 			abandonedAt: match.abandonedAt,
-			abandonedReason: match.abandonedReason,
-			round1ScribblerId: match.round1ScribblerId,
-			round1ScribbleRevealed: match.scribbleRevealed[0],
-			round2ScribbleRevealed: match.scribbleRevealed[1]
+			abandonedReason: match.abandonedReason
 		};
 	}
 
@@ -1216,46 +1394,25 @@ export class GameEngine {
 		}));
 	}
 
-	private phaseDuration(phase: GamePhase): number {
-		switch (phase) {
-			case 'matched':
-				return this.readyMs;
-			case 'round1_scribble':
-			case 'round2_scribble':
-				return this.scribbleMs;
-			case 'round1_draw':
-			case 'round2_draw':
-				return this.drawMs;
-			case 'round1_reveal':
-			case 'round2_reveal':
-				return this.revealMs;
-			default:
-				return 0;
-		}
-	}
-
 	private stampTime(match: MatchState, now: number): number {
-		const duration = this.phaseDuration(match.phase);
 		const startedAt = match.phaseStartedAt ?? now;
 		const elapsed = Math.floor(now - startedAt);
 		if (!Number.isFinite(elapsed)) return 0;
-		return Math.min(Math.max(elapsed, 0), duration);
+		return Math.min(Math.max(elapsed, 0), this.drawMs);
 	}
 
 	private drawingMatch(player: PlayerState): MatchState | null {
 		if (player.matchId === null) return null;
 		const match = this.matches.get(player.matchId);
 		if (!match || isTerminalPhase(match.phase)) return null;
+		if (drawKindForPhase(match.phase) !== 'draw') return null;
 		if (!this.canDraw(match, player.id)) return null;
 		return match;
 	}
 
 	private canDraw(match: MatchState, playerId: PlayerId): boolean {
-		const kind = drawKindForPhase(match.phase);
-		const role = match.roles.get(playerId);
-		if (kind === 'scribble') return role === 'A';
-		if (kind === 'finish') return role === 'B';
-		return false;
+		if (drawKindForPhase(match.phase) !== 'draw') return false;
+		return match.roles.get(playerId) === 'A';
 	}
 
 	private snapshotFor(player: PlayerState, now: number): Snapshot {
@@ -1268,7 +1425,7 @@ export class GameEngine {
 						match,
 						player.id,
 						this.canDraw(match, player.id),
-						opponent?.matchId === match.id && opponent.online
+						opponent !== undefined && opponent.matchId === match.id && opponent.online
 					)
 				: null;
 		return {
@@ -1278,7 +1435,8 @@ export class GameEngine {
 				playerId: player.id,
 				alias: player.alias,
 				queued: player.queued,
-				queueSize: player.queued ? this.queue.length : null
+				queueSize: player.queued ? this.queue.length : null,
+				inviteRoomId: player.inviteRoomId
 			},
 			match: matchView
 		};
@@ -1391,23 +1549,21 @@ export class GameEngine {
 			throw new Error('Invalid persisted rounds');
 		}
 		const toResult = (record: PersistedRoundRecord): RoundResultView | null => {
-			if (!record.resolution) return null;
+			if (!record.result) return null;
 			return {
 				round: record.round,
-				category: record.resolution.category,
-				label: record.resolution.labelText,
-				guess: record.bet?.guess ?? null,
-				outcome: record.resolution.outcome
+				category: record.result.category,
+				prompt: record.result.prompt,
+				guessed: record.result.guessed,
+				timeMs: record.result.timeMs,
+				attempts: record.result.attempts
 			};
 		};
 
-		const scribbleRevealed: [boolean, boolean] = [
-			state.match.round1ScribbleRevealed,
-			state.match.round2ScribbleRevealed
-		];
-
+		const round = state.match.round;
 		const match: MatchState = {
 			id: state.match.id,
+			origin: state.match.origin,
 			players,
 			roles: new Map<PlayerId, RoundRole>([
 				[participantA.playerId, 'A'],
@@ -1418,28 +1574,32 @@ export class GameEngine {
 				[participantB.playerId, participantB.alias]
 			]),
 			phase: state.match.phase,
-			round: state.match.round,
+			round,
 			round1Category: state.match.round1Category,
 			round2Category: state.match.round2Category,
-			category: state.match.round === 1 ? state.match.round1Category : state.match.round2Category,
+			round1Prompt: state.match.round1Prompt,
+			round2Prompt: state.match.round2Prompt,
+			category: round === 1 ? state.match.round1Category : state.match.round2Category,
+			prompt: round === 1 ? state.match.round1Prompt : state.match.round2Prompt,
 			phaseStartedAt: state.match.phaseStartedAt,
 			phaseDeadline: state.match.phaseDeadline,
 			createdAt: state.match.createdAt,
 			updatedAt: state.match.updatedAt,
 			completedAt: state.match.completedAt,
 			abandonedAt: state.match.abandonedAt,
-			round1ScribblerId: state.match.round1ScribblerId,
+			abandonedReason: state.match.abandonedReason,
 			round1Strokes,
 			round2Strokes,
 			roundPointCounts,
-			scribbleRevealed,
 			strokeMeta,
 			activeStroke: null,
-			labels: [restoredSubmission(round1.label), restoredSubmission(round2.label)],
-			bets: [restoredSubmission(round1.bet), restoredSubmission(round2.bet)],
+			guesses: [[], []],
 			results: [toResult(round1), toResult(round2)],
-			clipId: state.clipId,
-			abandonedReason: state.match.abandonedReason
+			chat: [],
+			nextReady: new Set(),
+			rematchReady: new Set(),
+			lastGuessAt: new Map(),
+			lastChatAt: new Map()
 		};
 
 		for (const player of restoredPlayers) this.players.set(player.id, player);
@@ -1474,7 +1634,8 @@ export class GameEngine {
 			queued: false,
 			matchId,
 			online: false,
-			offlineUntil: active ? now + this.reconnectGraceMs : null
+			offlineUntil: active ? now + this.reconnectGraceMs : null,
+			inviteRoomId: null
 		};
 	}
 
@@ -1524,6 +1685,10 @@ export class GameEngine {
 		if (index === -1) return false;
 		this.queue.splice(index, 1);
 		return true;
+	}
+
+	private deleteRoom(roomId: RoomId): void {
+		this.rooms.delete(roomId);
 	}
 
 	private maybeDeleteMatch(matchId: MatchId): void {

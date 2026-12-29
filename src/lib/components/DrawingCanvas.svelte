@@ -37,16 +37,10 @@
 	let ariaLabel = $derived.by(() => {
 		const match = session.match;
 		if (!match) return 'Drawing canvas';
-		const phase = match.phase;
-		if (phase === 'round1_scribble' || phase === 'round2_scribble') {
-			return match.self.roundRole === 'A'
-				? 'Drawing canvas. Draw your secret scribble.'
-				: 'Drawing canvas. Locked and blank while your partner scribbles in secret.';
-		}
-		if (phase === 'round1_draw' || phase === 'round2_draw') {
+		if (match.phase === 'round1_draw' || match.phase === 'round2_draw') {
 			return match.self.canDraw
-				? 'Drawing canvas. Your turn to finish the drawing.'
-				: 'Drawing canvas. Locked. Watching your partner draw live.';
+				? 'Drawing canvas. Draw the prompt.'
+				: 'Drawing canvas. Watching your partner draw live.';
 		}
 		return 'Drawing canvas. Final drawing, not editable.';
 	});

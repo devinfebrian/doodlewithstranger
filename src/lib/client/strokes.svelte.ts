@@ -69,7 +69,7 @@ export class StrokeBoard {
 			match !== null &&
 			match.id === this.matchId &&
 			match.self.canDraw &&
-			drawKindForPhase(match.phase) === 'finish' &&
+			drawKindForPhase(match.phase) === 'draw' &&
 			match.round === active.round;
 		if (active !== null && !keepActive) {
 			this.finishActive(false);
@@ -164,7 +164,7 @@ export class StrokeBoard {
 	}
 
 	applyOpponentEvent(event: StrokeEvent): void {
-		if (drawKindForPhase(this.phase ?? 'complete') !== 'finish') return;
+		if (drawKindForPhase(this.phase ?? 'complete') !== 'draw') return;
 
 		switch (event.kind) {
 			case 'start': {

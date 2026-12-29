@@ -182,6 +182,9 @@ const server = Bun.serve<SocketState>({
 		if (req.method === 'GET' && url.pathname === '/health') {
 			return Response.json({ ok: true, service: 'doodle-game', now: Date.now() });
 		}
+		if (req.method === 'GET' && url.pathname === '/metrics') {
+			return Response.json({ ok: true, ...repository.metrics() });
+		}
 		if (url.pathname === '/ws') {
 			if (!isOriginAllowed(req.headers.get('origin'))) {
 				return new Response('Forbidden', { status: 403 });

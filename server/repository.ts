@@ -1,12 +1,9 @@
-import type { ClipPayload } from '../src/lib/clip';
 import type {
-	ClipId,
 	DrawKind,
 	GamePhase,
 	MatchId,
 	PlayerId,
 	RoundNumber,
-	RoundOutcome,
 	RoundRole,
 	StrokeId,
 	StrokePoint,
@@ -15,14 +12,25 @@ import type {
 
 export type MatchStatus = 'active' | 'complete' | 'abandoned';
 export type AbandonedReason = 'disconnect' | 'persistence';
+export type MatchOrigin = 'queue' | 'invite' | 'rematch';
+
+export interface AggregateMatchMetrics {
+	completedMatches: number;
+	abandonedMatches: number;
+	activeMatches: number;
+	rematches: number;
+}
 
 export interface PersistedMatch {
 	id: MatchId;
 	status: MatchStatus;
+	origin: MatchOrigin;
 	phase: GamePhase;
 	round: RoundNumber;
 	round1Category: string;
 	round2Category: string;
+	round1Prompt: string;
+	round2Prompt: string;
 	phaseStartedAt: number | null;
 	phaseDeadline: number | null;
 	createdAt: number;
@@ -30,9 +38,6 @@ export interface PersistedMatch {
 	completedAt: number | null;
 	abandonedAt: number | null;
 	abandonedReason: AbandonedReason | null;
-	round1ScribblerId: PlayerId;
-	round1ScribbleRevealed: boolean;
-	round2ScribbleRevealed: boolean;
 }
 
 export interface CreateParticipantRecord {
@@ -67,43 +72,15 @@ export interface NewStroke {
 	updatedAt: number;
 }
 
-export interface PersistedLabel {
+export interface PersistedRoundResult {
 	matchId: MatchId;
 	round: RoundNumber;
 	category: string;
-	playerId: PlayerId;
-	text: string;
-	normalizedText: string;
-	submittedAt: number;
-}
-
-export interface PersistedBet {
-	matchId: MatchId;
-	round: RoundNumber;
-	playerId: PlayerId;
-	guess: string;
-	normalizedGuess: string;
-	submittedAt: number;
-}
-
-export interface PersistedRoundResolution {
-	matchId: MatchId;
-	round: RoundNumber;
-	category: string;
-	labelPlayerId: PlayerId | null;
-	labelText: string | null;
-	labelNormalized: string | null;
-	labelSubmittedAt: number | null;
-	betPlayerId: PlayerId;
-	outcome: RoundOutcome;
+	prompt: string;
+	guessed: boolean;
+	timeMs: number;
+	attempts: number;
 	resolvedAt: number;
-}
-
-export interface PersistedClip {
-	id: ClipId;
-	matchId: MatchId;
-	payload: ClipPayload;
-	createdAt: number;
 }
 
 export interface PersistedParticipantRecord {
@@ -116,9 +93,8 @@ export interface PersistedParticipantRecord {
 export interface PersistedRoundRecord {
 	round: RoundNumber;
 	category: string;
-	label: PersistedLabel | null;
-	bet: PersistedBet | null;
-	resolution: PersistedRoundResolution | null;
+	prompt: string;
+	result: PersistedRoundResult | null;
 }
 
 export interface PersistedMatchState {
@@ -126,7 +102,6 @@ export interface PersistedMatchState {
 	participants: [PersistedParticipantRecord, PersistedParticipantRecord];
 	strokes: PersistedStroke[];
 	rounds: [PersistedRoundRecord, PersistedRoundRecord];
-	clipId: ClipId | null;
 }
 
 export interface MatchIdentity {
@@ -144,7 +119,6 @@ export type MatchCommand =
 			type: 'save-match';
 			match: PersistedMatch;
 			roles?: readonly ParticipantRoleRecord[];
-			clip?: PersistedClip;
 	  }
 	| { type: 'stroke-start'; stroke: NewStroke }
 	| {
@@ -155,11 +129,9 @@ export type MatchCommand =
 			updatedAt: number;
 	  }
 	| { type: 'stroke-end'; matchId: MatchId; strokeId: StrokeId; endedAt: number }
-	| { type: 'save-label'; label: PersistedLabel }
-	| { type: 'save-bet'; bet: PersistedBet }
 	| {
 			type: 'resolve-round';
-			resolution: PersistedRoundResolution;
+			resolution: PersistedRoundResult;
 			match: PersistedMatch;
 			roles?: readonly ParticipantRoleRecord[];
 	  }
@@ -175,9 +147,6 @@ export interface MatchStore {
 	loadMatch(matchId: MatchId): MatchLoad;
 	listActiveMatchIds(): MatchId[];
 	findLatestMatchIdByTokenHash(tokenHash: string): MatchId | null;
+	metrics(): AggregateMatchMetrics;
 	close(): void;
-}
-
-export interface ClipReader {
-	readClip(clipId: string): ClipPayload | null;
 }
