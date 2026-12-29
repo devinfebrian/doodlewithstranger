@@ -40,6 +40,10 @@ function resolveWsUrl(): string {
 	return `${protocol}//${window.location.hostname}:${DEFAULT_WS_PORT}/ws`;
 }
 
+function isTerminalMatch(match: MatchView): boolean {
+	return match.phase === 'complete' || match.phase === 'abandoned';
+}
+
 function readStoredToken(): string | null {
 	try {
 		const token = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
@@ -389,7 +393,7 @@ export class GameSession {
 	private tryJoinPendingRoom(snapshot: Snapshot): void {
 		const pending = this.pendingRoomId;
 		if (pending === null) return;
-		if (snapshot.match !== null) {
+		if (snapshot.match !== null && !isTerminalMatch(snapshot.match)) {
 			this.pendingRoomId = null;
 			return;
 		}
@@ -408,7 +412,7 @@ export class GameSession {
 	private applySnapshot(snapshot: Snapshot): void {
 		this.snapshot = snapshot;
 		const match = snapshot.match;
-		if (match !== null) this.pendingRoomId = null;
+		if (match !== null && !isTerminalMatch(match)) this.pendingRoomId = null;
 		this.anchorServerNow = snapshot.serverNow;
 		this.anchorReceivedAt = performance.now();
 		this.anchorDeadline = match?.phaseDeadline ?? null;

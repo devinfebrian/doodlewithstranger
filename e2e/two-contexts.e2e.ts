@@ -163,6 +163,51 @@ test('two anonymous players finish two rounds, chat in reveal, and rematch', asy
 	expect(newPrompt).not.toBe(round2Prompt);
 });
 
+test('invite link joins when the guest already has a completed match token', async ({ browser }) => {
+	const first = await openPlayer(browser);
+	const second = await openPlayer(browser);
+
+	await first.getByTestId('queue-button').click();
+	await second.getByTestId('queue-button').click();
+	await waitPhase(first, 'matched');
+	await waitPhase(second, 'matched');
+	const oldMatchId = await first.getByTestId('game').getAttribute('data-match-id');
+
+	const firstIsDrawer =
+		(await first.getByTestId('role-badge').innerText()).trim().toLowerCase() === 'drawer';
+	const drawer = firstIsDrawer ? first : second;
+	const guesser = firstIsDrawer ? second : first;
+	await waitPhase(drawer, 'round1_draw');
+	await waitPhase(guesser, 'round1_draw');
+	const round1Prompt = (await drawer.getByTestId('prompt').innerText()).trim();
+	await submitGuess(guesser, round1Prompt);
+	await waitPhase(drawer, 'round1_reveal');
+	await waitPhase(guesser, 'round1_reveal');
+	await drawer.getByTestId('next-round-button').click();
+	await guesser.getByTestId('next-round-button').click();
+	await waitPhase(drawer, 'round2_draw');
+	await waitPhase(guesser, 'round2_draw');
+
+	const drawerRound2 = firstIsDrawer ? second : first;
+	const guesserRound2 = firstIsDrawer ? first : second;
+	const round2Prompt = (await drawerRound2.getByTestId('prompt').innerText()).trim();
+	await submitGuess(guesserRound2, round2Prompt);
+	await waitPhase(drawerRound2, 'complete');
+	await waitPhase(guesserRound2, 'complete');
+
+	await first.getByTestId('find-new-player-button').click();
+	await expect(first.getByTestId('cancel-queue-button')).toBeVisible();
+	await first.getByTestId('cancel-queue-button').click();
+	await first.getByTestId('invite-button').click();
+	await expect(first.getByTestId('invite-link')).toBeVisible();
+	const link = (await first.getByTestId('invite-link').innerText()).trim();
+
+	await second.goto(link);
+	await waitPhase(first, 'matched', 5_000);
+	await waitPhase(second, 'matched', 5_000);
+	expect(await second.getByTestId('game').getAttribute('data-match-id')).not.toBe(oldMatchId);
+});
+
 test('private invite link starts a match and cannot be reused', async ({ browser }) => {
 	const inviter = await openPlayer(browser);
 	await inviter.getByTestId('invite-button').click();
